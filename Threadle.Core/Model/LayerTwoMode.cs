@@ -228,20 +228,33 @@ namespace Threadle.Core.Model
                 int total = 0;
                 foreach (var he in hec.HyperEdges) total += he.NbrNodes - 1;
                 if (total == 0) return null;
-                int k = Misc.Random.Next(total);
-                int offset = 0;
-                foreach (var he in hec.HyperEdges)
+                while (true)
                 {
-                    int heCount = he.NbrNodes - 1;
-                    if (k < offset + heCount)
+                    // Draw a co-member in proportion to shared hyperedges...
+                    int k = Misc.Random.Next(total);
+                    int offset = 0;
+                    uint pick = nodeId;
+                    foreach (var he in hec.HyperEdges)
                     {
-                        uint pick;
-                        do { pick = he.NodeIds[Misc.Random.Next(he.NbrNodes)]; } while (pick == nodeId);
-                        return pick;
+                        int heCount = he.NbrNodes - 1;
+                        if (k < offset + heCount)
+                        {
+                            do { pick = he.NodeIds[Misc.Random.Next(he.NbrNodes)]; } while (pick == nodeId);
+                            break;
+                        }
+                        offset += heCount;
                     }
-                    offset += heCount;
+                    // ...and accept it with probability 1 / (shared hyperedges): uniform over distinct co-members
+                    int shared = 0;
+                    if (GetNonEmptyHyperedgeCollection(pick) is HyperedgeCollection other)
+                    {
+                        var (small, large) = hec.HyperEdges.Count <= other.HyperEdges.Count ? (hec.HyperEdges, other.HyperEdges) : (other.HyperEdges, hec.HyperEdges);
+                        foreach (var he in small)
+                            if (large.Contains(he)) shared++;
+                    }
+                    if (shared <= 1 || Misc.Random.Next(shared) == 0)
+                        return pick;
                 }
-                return null;
             }
         }
 

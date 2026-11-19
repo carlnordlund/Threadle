@@ -547,6 +547,17 @@
 
 ### Fixes
 
+- **`getrandomalter()` and `rwfpt()` on a single 2-mode layer, unweighted, now
+  pick each co-member equally often.** With exactly one 2-mode layer in use and
+  `weighted=false` (also when `layernames` is omitted and the network has only
+  that layer), an alter sharing several hyperedges with the node was picked
+  more often, in proportion to the shared hyperedges, as if weighted. Every
+  other combination already gave each distinct co-member once per 2-mode layer.
+  The pick is now uniform over distinct co-members, still without building the
+  alter list (a co-member is drawn as before and kept with probability
+  1 / shared hyperedges). `weighted=true` is unchanged: a co-member weighs the
+  number of hyperedges it shares with the node.
+
 - **Attribute values that do not fit their type are no longer silently
   dropped.** An 11-digit census tract code in an `Int` column (32-bit,
   −2,147,483,648 to 2,147,483,647), or text in a numeric column, used to
