@@ -67,7 +67,9 @@ namespace Threadle.Core.Model
         /// O(1) rejection sampling, zero allocation. Multi-hyperedge nodes: a co-member is drawn in proportion
         /// to shared hyperedges (hyperedge picked by size - 1, then a random other member) and accepted with
         /// probability 1 / (number of hyperedges it shares with nodeId), else drawn again; each attempt costs
-        /// O(number of nodeId's hyperedges). Returns null if the node has no alters.
+        /// O(number of nodeId's hyperedges). The expected number of attempts is the mean number of hyperedges shared
+        /// per co-member; once the attempts have cost as much as listing the co-members, the pick is made from the
+        /// de-duplicated list instead (equally exact). Returns null if the node has no alters.
         /// </summary>
         uint? PickRandomAlterO1(uint nodeId);
 

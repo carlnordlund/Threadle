@@ -555,7 +555,9 @@
   other combination already gave each distinct co-member once per 2-mode layer.
   The pick is now uniform over distinct co-members, still without building the
   alter list (a co-member is drawn as before and kept with probability
-  1 / shared hyperedges). `weighted=true` is unchanged: a co-member weighs the
+  1 / shared hyperedges, else drawn again; when a node shares very many
+  hyperedges with few co-members, the pick falls back to the de-duplicated
+  list after a bounded number of attempts). `weighted=true` is unchanged: a co-member weighs the
   number of hyperedges it shares with the node.
 
 - **Attribute values that do not fit their type are no longer silently

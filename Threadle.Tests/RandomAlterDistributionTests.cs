@@ -82,4 +82,45 @@ public class RandomAlterDistributionTests
             Assert.Equal(0.25, Share(net, 0, alter, ["h"], false, false), 0.02);
         Assert.Equal(3.0 / 6, Share(net, 0, 1, ["h"], false, true), 0.02); // weighted: 3 of 3+1+1+1
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TwoTwoModeLayers_DeduplicatePerLayer_KeepOneTiePerLayer(bool packed)
+    {
+        // 0 and 1 share two hyperedges in h1 and four in h2; 0 and 2 share one in h1.
+        // Unweighted pooled: one tie 0-1 per layer, i.e. ties 1 (h1), 2 (h1), 1 (h2)
+        var ns = new Nodeset("ns");
+        for (uint i = 0; i < 3; i++) ns.AddNode(i);
+        var net = new Network("n", ns);
+        net.AddLayerTwoMode("h1");
+        net.AddLayerTwoMode("h2");
+        net.AddHyperedge("h1", "a", [0, 1]);
+        net.AddHyperedge("h1", "b", [0, 1]);
+        net.AddHyperedge("h1", "c", [0, 2]);
+        for (int k = 0; k < 4; k++) net.AddHyperedge("h2", $"x{k}", [0, 1]);
+        if (packed) Assert.True(net.Pack(null).Success);
+        string[] layers = ["h1", "h2"];
+        Assert.Equal(2.0 / 3, Share(net, 0, 1, layers, false, false), 0.02);
+        Assert.Equal(6.0 / 7, Share(net, 0, 1, layers, false, true), 0.02);   // 2 + 4 of 2 + 1 + 4
+        Assert.Equal(0.75, Share(net, 0, 1, layers, true, false), 0.02);      // h1: 1/2, h2: 1
+        Assert.Equal(5.0 / 6, Share(net, 0, 1, layers, true, true), 0.02);    // h1: 2/3, h2: 1
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SingleTwoModeLayer_HeavySharing_StaysUniform(bool packed)
+    {
+        // 0 shares 300 hyperedges with 1 and one with 2: the rejection loop gives up early and picks from the
+        // de-duplicated list, which must still be uniform
+        var ns = new Nodeset("ns");
+        for (uint i = 0; i < 3; i++) ns.AddNode(i);
+        var net = new Network("n", ns);
+        net.AddLayerTwoMode("h");
+        for (int k = 0; k < 300; k++) net.AddHyperedge("h", $"x{k}", [0, 1]);
+        net.AddHyperedge("h", "y", [0, 2]);
+        if (packed) Assert.True(net.Pack(null).Success);
+        Assert.Equal(0.5, Share(net, 0, 1, ["h"], false, false, 20000), 0.02);
+    }
 }

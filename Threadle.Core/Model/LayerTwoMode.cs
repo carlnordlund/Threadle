@@ -228,8 +228,18 @@ namespace Threadle.Core.Model
                 int total = 0;
                 foreach (var he in hec.HyperEdges) total += he.NbrNodes - 1;
                 if (total == 0) return null;
+                // Each attempt costs about one pass over nodeId's hyperedges; once the attempts together have cost
+                // as much as listing all co-members (total), pick from the de-duplicated list instead. Still exactly
+                // uniform: whether that happens depends only on the number of rejections, not on what was drawn.
+                long budget = total;
+                int attemptCost = hec.HyperEdges.Count + 1;
                 while (true)
                 {
+                    if ((budget -= attemptCost) < 0)
+                    {
+                        uint[] alters = GetNodeAlters(nodeId, EdgeTraversal.Both);
+                        return alters.Length == 0 ? null : alters[Misc.Random.Next(alters.Length)];
+                    }
                     // Draw a co-member in proportion to shared hyperedges...
                     int k = Misc.Random.Next(total);
                     int offset = 0;
