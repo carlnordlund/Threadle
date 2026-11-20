@@ -375,7 +375,9 @@ namespace Threadle.Core.Model
             }
             else
             {
-                // Multiple hyperedges: two-step proportional pick weighted by (size-1)
+                // Multiple hyperedges: draw a co-member in proportion to shared hyperedges (hyperedge by size-1,
+                // then a random other member), accept it with probability 1 / (shared hyperedges), else redraw:
+                // uniform over distinct co-members
                 int total = 0;
                 for (int k = nStart; k < nEnd; k++)
                 {
@@ -383,23 +385,46 @@ namespace Threadle.Core.Model
                     total += _offsetsHyperedges[h + 1] - _offsetsHyperedges[h] - 1;
                 }
                 if (total == 0) return null;
-                int r = Misc.Random.Next(total);
-                int offset = 0;
-                for (int k = nStart; k < nEnd; k++)
+                // Each attempt costs about one pass over nodeId's hyperedges; once the attempts together have cost
+                // as much as listing all co-members (total), pick from the de-duplicated list instead. Still exactly
+                // uniform: whether that happens depends only on the number of rejections, not on what was drawn.
+                long budget = total;
+                int attemptCost = nEnd - nStart + 1;
+                while (true)
                 {
-                    int h = _nodeIdHyperedgesFlat[k];
-                    int hStart = _offsetsHyperedges[h];
-                    int hCount = _offsetsHyperedges[h + 1] - hStart - 1;
-                    if (r < offset + hCount)
+                    if ((budget -= attemptCost) < 0)
                     {
-                        int hSize = hCount + 1;
-                        uint pick;
-                        do { pick = _hyperedgeNodeIdsFlat[hStart + Misc.Random.Next(hSize)]; } while (pick == nodeId);
-                        return pick;
+                        uint[] alters = GetNodeAlters(nodeId, EdgeTraversal.Both);
+                        return alters.Length == 0 ? null : alters[Misc.Random.Next(alters.Length)];
                     }
-                    offset += hCount;
+                    int r = Misc.Random.Next(total);
+                    int offset = 0;
+                    uint pick = nodeId;
+                    for (int k = nStart; k < nEnd; k++)
+                    {
+                        int h = _nodeIdHyperedgesFlat[k];
+                        int hStart = _offsetsHyperedges[h];
+                        int hCount = _offsetsHyperedges[h + 1] - hStart - 1;
+                        if (r < offset + hCount)
+                        {
+                            int hSize = hCount + 1;
+                            do { pick = _hyperedgeNodeIdsFlat[hStart + Misc.Random.Next(hSize)]; } while (pick == nodeId);
+                            break;
+                        }
+                        offset += hCount;
+                    }
+                    // Shared hyperedges: members of each hyperedge are sorted, so a binary search per hyperedge
+                    int shared = 0;
+                    for (int k = nStart; k < nEnd; k++)
+                    {
+                        int h = _nodeIdHyperedgesFlat[k];
+                        int hStart = _offsetsHyperedges[h];
+                        if (Array.BinarySearch(_hyperedgeNodeIdsFlat, hStart, _offsetsHyperedges[h + 1] - hStart, pick) >= 0)
+                            shared++;
+                    }
+                    if (shared <= 1 || Misc.Random.Next(shared) == 0)
+                        return pick;
                 }
-                return null;
             }
         }
 
