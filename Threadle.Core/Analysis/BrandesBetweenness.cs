@@ -81,7 +81,19 @@ namespace Threadle.Core.Analysis
                 internal uint[] OutNbrs = [];
                 internal int[]? InOffsets;
                 internal uint[]? InNbrs;
+                /// <summary>
+                /// <see cref="OutNbrs"/> / <see cref="InNbrs"/> as compact indices, translated once for this command
+                /// when the ids are scattered (see GraphAlgorithms.TranslateNeighbours); null otherwise, and each
+                /// id is looked up per visit.
+                /// </summary>
+                internal int[]? OutIdx, InIdx;
                 internal bool FwdOut, FwdIn, RevOut, RevIn;
+
+                [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+                internal int Out(int j, Context ctx) => OutIdx != null ? OutIdx[j] : ctx.IndexOf(OutNbrs[j]);
+
+                [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+                internal int In(int j, Context ctx) => InIdx != null ? InIdx[j] : ctx.IndexOf(InNbrs![j]);
             }
 
             internal Context(uint[] nodeIds, Dictionary<uint, int> nodeIndex, List<ILayerOneMode> oneModes,
@@ -121,6 +133,11 @@ namespace Threadle.Core.Analysis
                         om.FwdIn = layer.IsDirectional && (traversal == EdgeTraversal.In || traversal == EdgeTraversal.Both) && hasIn;
                         om.RevOut = !layer.IsDirectional || ReverseTraversal == EdgeTraversal.Out || ReverseTraversal == EdgeTraversal.Both;
                         om.RevIn = layer.IsDirectional && (ReverseTraversal == EdgeTraversal.In || ReverseTraversal == EdgeTraversal.Both) && hasIn;
+                        // Both passes (and the surplus-connection count below) read these directions
+                        if (om.FwdOut || om.RevOut)
+                            om.OutIdx = GraphAlgorithms.TranslateNeighbours(om.OutNbrs, nodeIndex, DirectIndex, DirectBase);
+                        if (om.FwdIn || om.RevIn)
+                            om.InIdx = GraphAlgorithms.TranslateNeighbours(om.InNbrs!, nodeIndex, DirectIndex, DirectBase);
                     }
                     OneModes[li] = om;
                 }
@@ -187,23 +204,23 @@ namespace Threadle.Core.Analysis
                                 var layerSeen = new HashSet<int>();
                                 for (int j = om.OutOffsets[p], e = om.OutOffsets[p + 1]; j < e; j++)
                                 {
-                                    int v = IndexOf(om.OutNbrs[j]);
+                                    int v = om.Out(j, this);
                                     if (v >= 0 && layerSeen.Add(v)) Hit(v);
                                 }
                                 if (om.InOffsets != null && om.InNbrs != null)
                                     for (int j = om.InOffsets[p], e = om.InOffsets[p + 1]; j < e; j++)
                                     {
-                                        int v = IndexOf(om.InNbrs[j]);
+                                        int v = om.InIdx != null ? om.InIdx[j] : IndexOf(om.InNbrs[j]);
                                         if (v >= 0 && layerSeen.Add(v)) Hit(v);
                                     }
                                 continue;
                             }
                             if (om.RevOut)
                                 for (int j = om.OutOffsets[p], e = om.OutOffsets[p + 1]; j < e; j++)
-                                    Hit(IndexOf(om.OutNbrs[j]));
+                                    Hit(om.Out(j, this));
                             if (om.RevIn)
                                 for (int j = om.InOffsets![p], e = om.InOffsets[p + 1]; j < e; j++)
-                                    Hit(IndexOf(om.InNbrs![j]));
+                                    Hit(om.In(j, this));
                         }
                         foreach (var inc in TwoModes)
                             for (int k = inc.NodeOffsets[w], kEnd = inc.NodeOffsets[w + 1]; k < kEnd; k++)
@@ -431,7 +448,7 @@ namespace Threadle.Core.Analysis
                     if (om.FwdOut)
                         for (int j = om.OutOffsets[p], e = om.OutOffsets[p + 1]; j < e; j++)
                         {
-                            int vIdx = ctx.IndexOf(om.OutNbrs[j]);
+                            int vIdx = om.Out(j, ctx);
                             if (om.Dedup)
                             {
                                 if (vIdx < 0 || s.Seen[vIdx] == seen) continue;
@@ -442,7 +459,7 @@ namespace Threadle.Core.Analysis
                     if (om.FwdIn)
                         for (int j = om.InOffsets![p], e = om.InOffsets[p + 1]; j < e; j++)
                         {
-                            int vIdx = ctx.IndexOf(om.InNbrs![j]);
+                            int vIdx = om.In(j, ctx);
                             if (om.Dedup)
                             {
                                 if (vIdx < 0 || s.Seen[vIdx] == seen) continue;
@@ -562,7 +579,7 @@ namespace Threadle.Core.Analysis
                         if (om.RevOut)
                             for (int j = om.OutOffsets[p], e = om.OutOffsets[p + 1]; j < e; j++)
                             {
-                                int vIdx = ctx.IndexOf(om.OutNbrs[j]);
+                                int vIdx = om.Out(j, ctx);
                                 if (om.Dedup)
                                 {
                                     if (vIdx < 0 || s.Seen[vIdx] == seen) continue;
@@ -573,7 +590,7 @@ namespace Threadle.Core.Analysis
                         if (om.RevIn)
                             for (int j = om.InOffsets![p], e = om.InOffsets[p + 1]; j < e; j++)
                             {
-                                int vIdx = ctx.IndexOf(om.InNbrs![j]);
+                                int vIdx = om.In(j, ctx);
                                 if (om.Dedup)
                                 {
                                     if (vIdx < 0 || s.Seen[vIdx] == seen) continue;
