@@ -225,6 +225,72 @@ namespace Threadle.Core.Analysis
         internal const int DirectIndexMaxSlotsPerNode = 32;
         private const int DirectIndexMinSlots = 1 << 20;
 
+        /// <summary>When <see cref="TranslateNeighbours"/> translates a packed 1-mode layer's neighbour ids.</summary>
+        internal enum NeighbourTranslation
+        {
+            /// <summary>Only when the ids are too scattered for the direct-address array and the copy fits in memory.</summary>
+            Auto,
+            /// <summary>Always (tests).</summary>
+            On,
+            /// <summary>Never: every edge visit looks the id up (tests).</summary>
+            Off
+        }
+
+        /// <summary>
+        /// When packed 1-mode neighbour ids are translated once per command (see <see cref="TranslateNeighbours"/>).
+        /// Auto except in tests; results are identical whatever the setting, only the speed differs.
+        /// </summary>
+        internal static NeighbourTranslation NeighbourTranslationMode = NeighbourTranslation.Auto;
+
+        /// <summary>
+        /// Share of the memory still available that a translated neighbour array may take (see
+        /// <see cref="TranslateNeighbours"/>).
+        /// </summary>
+        private const double NeighbourTranslationMemoryShare = 0.25;
+
+        /// <summary>
+        /// Translates a packed 1-mode layer's neighbour ids (one CSR neighbour array) into the command's compact
+        /// node indices, once, so that traversals read an index per edge instead of looking each id up on every
+        /// visit (-1 for an id outside the command's nodes, exactly as the lookup gives). In Auto mode this is
+        /// done only when the ids are too scattered for the direct-address array (<paramref name="direct"/> is
+        /// null), where every lookup is a dictionary lookup, and when the copy (4 bytes per entry) takes at most
+        /// a quarter of the memory still available; otherwise null, and the traversal looks ids up per edge as
+        /// before. The array is the command's own: nothing is stored on the layer. Done in parallel; the
+        /// dictionary is only read.
+        /// </summary>
+        internal static int[]? TranslateNeighbours(uint[] neighbourIds, Dictionary<uint, int> nodeIndex, int[]? direct, uint directBase)
+        {
+            var mode = NeighbourTranslationMode;
+            if (mode == NeighbourTranslation.Off || neighbourIds.Length == 0)
+                return null;
+            if (mode == NeighbourTranslation.Auto)
+            {
+                if (direct != null)
+                    return null;
+                long bytes = 4L * neighbourIds.Length;
+                long available = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes - GC.GetTotalMemory(false);
+                if (bytes > available * NeighbourTranslationMemoryShare)
+                    return null;
+            }
+            var translated = new int[neighbourIds.Length];
+            const int chunk = 1 << 16;
+            int chunks = (neighbourIds.Length + chunk - 1) / chunk;
+            System.Threading.Tasks.Parallel.For(0, chunks, Threadle.Core.Utilities.UserSettings.GetParallelOptions(), c =>
+            {
+                int start = c * chunk, end = Math.Min(neighbourIds.Length, start + chunk);
+                if (direct != null)
+                    for (int j = start; j < end; j++)
+                    {
+                        uint v = neighbourIds[j];
+                        translated[j] = v - directBase < (uint)direct.Length ? direct[v - directBase] : -1;
+                    }
+                else
+                    for (int j = start; j < end; j++)
+                        translated[j] = nodeIndex.TryGetValue(neighbourIds[j], out int i) ? i : -1;
+            });
+            return translated;
+        }
+
         /// <summary>
         /// Read-only, per-operation precomputation for the scratch-based <see cref="BFS(uint, BFSContext, BFSScratch)"/>:
         /// built once by a caller that runs many BFS calls over the same node universe and layers (one per
@@ -247,6 +313,9 @@ namespace Threadle.Core.Analysis
             internal readonly List<LayerTwoMode> TwoModesDynamic;
             internal readonly EdgeTraversal Traversal;
             internal readonly StaticTwoModeIndex[] TwoModesStatic;
+
+            /// <summary>Whether packed 1-mode neighbour ids may be translated for this command (see <see cref="TranslateNeighbours"/>).</summary>
+            internal readonly bool TranslateNeighbourIds;
 
             /// <summary>
             /// Parallel to <see cref="OneModes"/>: for a packed (static) 1-mode layer, direct access to its own
@@ -275,8 +344,27 @@ namespace Threadle.Core.Analysis
                 internal uint[] Neighbors = [];
                 internal int[]? InOffsets;
                 internal uint[]? InNeighbors;
+                /// <summary>
+                /// <see cref="Neighbors"/> / <see cref="InNeighbors"/> as compact indices (-1 outside the node
+                /// universe), translated once for this command (see <see cref="TranslateNeighbours"/>); null when
+                /// not translated, and the traversal then looks each id up.
+                /// </summary>
+                internal int[]? NeighborIdx;
+                internal int[]? InNeighborIdx;
                 internal bool UseOut;
                 internal bool UseIn;
+
+                /// <summary>
+                /// Translates the directions this traversal follows and that are not translated yet (see
+                /// <see cref="TranslateNeighbours"/>).
+                /// </summary>
+                internal void Translate(Dictionary<uint, int> nodeIndex, int[]? direct, uint directBase)
+                {
+                    if (UseOut && NeighborIdx == null)
+                        NeighborIdx = TranslateNeighbours(Neighbors, nodeIndex, direct, directBase);
+                    if (UseIn && InNeighborIdx == null)
+                        InNeighborIdx = TranslateNeighbours(InNeighbors!, nodeIndex, direct, directBase);
+                }
             }
 
             /// <summary>One static 2-mode layer, re-indexed into the operation's compact node numbering.</summary>
@@ -291,8 +379,9 @@ namespace Threadle.Core.Analysis
                 internal int HyperedgeCount;
             }
 
-            private BFSContext(Dictionary<uint, int> nodeIndex, uint[] nodeIds, List<ILayerOneMode> oneModes, StaticOneModeIndex?[] oneModesStatic, int[]? directIndex, uint directBase, List<LayerTwoMode> twoModesDynamic, StaticTwoModeIndex[] twoModesStatic, EdgeTraversal traversal)
+            private BFSContext(Dictionary<uint, int> nodeIndex, uint[] nodeIds, List<ILayerOneMode> oneModes, StaticOneModeIndex?[] oneModesStatic, int[]? directIndex, uint directBase, List<LayerTwoMode> twoModesDynamic, StaticTwoModeIndex[] twoModesStatic, EdgeTraversal traversal, bool translateNeighbourIds)
             {
+                TranslateNeighbourIds = translateNeighbourIds;
                 DirectBase = directBase;
                 NodeIndex = nodeIndex;
                 NodeIds = nodeIds;
@@ -324,19 +413,26 @@ namespace Threadle.Core.Analysis
                         Neighbors = src.Neighbors,
                         InOffsets = src.InOffsets,
                         InNeighbors = src.InNeighbors,
+                        NeighborIdx = src.NeighborIdx,
+                        InNeighborIdx = src.InNeighborIdx,
                         UseOut = !directional || traversal == EdgeTraversal.Out || traversal == EdgeTraversal.Both,
                         UseIn = directional && (traversal == EdgeTraversal.In || traversal == EdgeTraversal.Both)
                             && src.InOffsets != null && src.InNeighbors != null
                     };
+                    if (TranslateNeighbourIds)
+                        statics[li]!.Translate(NodeIndex, DirectIndex, DirectBase);
                 }
-                return new BFSContext(NodeIndex, NodeIds, OneModes, statics, DirectIndex, DirectBase, TwoModesDynamic, TwoModesStatic, traversal);
+                return new BFSContext(NodeIndex, NodeIds, OneModes, statics, DirectIndex, DirectBase, TwoModesDynamic, TwoModesStatic, traversal, TranslateNeighbourIds);
             }
 
             /// <summary>
             /// Builds the context for one operation. <paramref name="nodeIndex"/> must map every id in
             /// <paramref name="nodeIds"/> to its position there (the same pair the plain BFS takes).
+            /// <paramref name="translateNeighbourIds"/> false keeps the per-edge id lookup for packed 1-mode layers
+            /// even when their ids are scattered: for callers whose traversals visit only a small part of the edges
+            /// (see <see cref="TranslateNeighbours"/>).
             /// </summary>
-            internal static BFSContext Create(Dictionary<uint, int> nodeIndex, uint[] nodeIds, List<ILayerOneMode> oneModes, List<LayerTwoMode> twoModesDynamic, List<LayerTwoModeStatic> twoModesStatic, EdgeTraversal traversal)
+            internal static BFSContext Create(Dictionary<uint, int> nodeIndex, uint[] nodeIds, List<ILayerOneMode> oneModes, List<LayerTwoMode> twoModesDynamic, List<LayerTwoModeStatic> twoModesStatic, EdgeTraversal traversal, bool translateNeighbourIds = true)
             {
                 int n = nodeIds.Length;
                 var statics = new StaticTwoModeIndex[twoModesStatic.Count];
@@ -411,9 +507,11 @@ namespace Threadle.Core.Analysis
                         UseOut = useOut,
                         UseIn = useIn
                     };
+                    if (translateNeighbourIds)
+                        oneModesStatic[li]!.Translate(nodeIndex, directIndex, directBase);
                 }
 
-                return new BFSContext(nodeIndex, nodeIds, oneModes, oneModesStatic, directIndex, directBase, twoModesDynamic, statics, traversal);
+                return new BFSContext(nodeIndex, nodeIds, oneModes, oneModesStatic, directIndex, directBase, twoModesDynamic, statics, traversal, translateNeighbourIds);
             }
         }
 
@@ -553,14 +651,20 @@ namespace Threadle.Core.Analysis
                     if (fast.UseOut)
                     {
                         uint[] nb = fast.Neighbors;
+                        int[]? nbIdx = fast.NeighborIdx;
                         for (int j = fast.Offsets[p], jEnd = fast.Offsets[p + 1]; j < jEnd; j++)
                         {
-                            uint v = nb[j];
                             int vIdx;
-                            if (direct != null)
-                                vIdx = v - directBase < (uint)direct.Length ? direct[v - directBase] : -1;
-                            else if (!nodeIndex.TryGetValue(v, out vIdx))
-                                vIdx = -1;
+                            if (nbIdx != null)
+                                vIdx = nbIdx[j];
+                            else
+                            {
+                                uint v = nb[j];
+                                if (direct != null)
+                                    vIdx = v - directBase < (uint)direct.Length ? direct[v - directBase] : -1;
+                                else if (!nodeIndex.TryGetValue(v, out vIdx))
+                                    vIdx = -1;
+                            }
                             if (vIdx >= 0 && dist[vIdx] < 0)
                             {
                                 dist[vIdx] = next;
@@ -572,14 +676,20 @@ namespace Threadle.Core.Analysis
                     {
                         uint[] nb = fast.InNeighbors!;
                         int[] off = fast.InOffsets!;
+                        int[]? nbIdx = fast.InNeighborIdx;
                         for (int j = off[p], jEnd = off[p + 1]; j < jEnd; j++)
                         {
-                            uint v = nb[j];
                             int vIdx;
-                            if (direct != null)
-                                vIdx = v - directBase < (uint)direct.Length ? direct[v - directBase] : -1;
-                            else if (!nodeIndex.TryGetValue(v, out vIdx))
-                                vIdx = -1;
+                            if (nbIdx != null)
+                                vIdx = nbIdx[j];
+                            else
+                            {
+                                uint v = nb[j];
+                                if (direct != null)
+                                    vIdx = v - directBase < (uint)direct.Length ? direct[v - directBase] : -1;
+                                else if (!nodeIndex.TryGetValue(v, out vIdx))
+                                    vIdx = -1;
+                            }
                             if (vIdx >= 0 && dist[vIdx] < 0)
                             {
                                 dist[vIdx] = next;
@@ -704,15 +814,17 @@ namespace Threadle.Core.Analysis
                         if (fast.UseOut)
                         {
                             uint[] nb = fast.Neighbors;
+                            int[]? nbIdx = fast.NeighborIdx;
                             for (int j = fast.Offsets[p], jEnd = fast.Offsets[p + 1]; j < jEnd; j++)
-                                Reach(IndexOf(nb[j]));
+                                Reach(nbIdx != null ? nbIdx[j] : IndexOf(nb[j]));
                         }
                         if (fast.UseIn)
                         {
                             uint[] nb = fast.InNeighbors!;
                             int[] off = fast.InOffsets!;
+                            int[]? nbIdx = fast.InNeighborIdx;
                             for (int j = off[p], jEnd = off[p + 1]; j < jEnd; j++)
-                                Reach(IndexOf(nb[j]));
+                                Reach(nbIdx != null ? nbIdx[j] : IndexOf(nb[j]));
                         }
                     }
                     for (int li = 0; li < twoModesDynamic.Count; li++)

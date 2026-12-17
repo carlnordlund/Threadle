@@ -199,15 +199,17 @@ namespace Threadle.Core.Analysis
                     if (fast.UseOut)
                     {
                         uint[] nb = fast.Neighbors;
+                        int[]? nbIdx = fast.NeighborIdx;
                         for (int j = fast.Offsets[p], jEnd = fast.Offsets[p + 1]; j < jEnd; j++)
-                            if (Reach(IndexOf(nb[j]), u, out meeting, out otherDistance)) return true;
+                            if (Reach(nbIdx != null ? nbIdx[j] : IndexOf(nb[j]), u, out meeting, out otherDistance)) return true;
                     }
                     if (fast.UseIn)
                     {
                         uint[] nb = fast.InNeighbors!;
                         int[] off = fast.InOffsets!;
+                        int[]? nbIdx = fast.InNeighborIdx;
                         for (int j = off[p], jEnd = off[p + 1]; j < jEnd; j++)
-                            if (Reach(IndexOf(nb[j]), u, out meeting, out otherDistance)) return true;
+                            if (Reach(nbIdx != null ? nbIdx[j] : IndexOf(nb[j]), u, out meeting, out otherDistance)) return true;
                     }
                 }
                 for (int li = 0; li < ctx.TwoModesDynamic.Count; li++)
