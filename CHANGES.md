@@ -252,6 +252,30 @@
 
 ### Performance
 
+- **Fast traversal also for widely scattered node ids.** When node ids are
+  spread too thinly for the direct-address array (for example a county's
+  residents keeping statewide person ids: 343,000 ids spread over 818
+  million values), every edge visit in a packed 1-mode layer looked its id up
+  in a dictionary. Such a layer's neighbour ids are now translated into the
+  command's compact node numbers once, in parallel, before the traversal
+  starts, and the traversal reads those directly. This applies to
+  `components()`, `diameter()`, `eccentricity()`, `closenesscentrality()`,
+  `harmoniccentrality()`, `shortestpathsattributes()`, `betweenness()` (both
+  passes) and large `shortestpaths()` batches (a small batch, whose
+  early-stopping searches touch only a few edges, keeps the lookup).
+  - The translated copy takes 4 bytes per neighbour entry, for the duration
+    of the command only; nothing is stored on the layer and files are
+    unchanged. It is made only when it fits in a quarter of the memory still
+    available; otherwise the lookup is used as before.
+  - Results are identical (new test `NeighbourTranslationTests.cs` compares
+    translation forced on, forced off and automatic, with small and scattered
+    ids, on directed, valued, unpacked and 2-mode layers and with nodes
+    added and removed after packing).
+  - 60,000-node test network with 14.5 million neighbour entries and
+    scattered ids, 4 threads: `components()` 0.29 s → 0.15 s,
+    betweenness (40 sources) 8.4 s → 2.1 s (the same as with compact ids),
+    exact diameter about 340 s → 35 s. The translation pass itself took
+    0.07 s and 55 MB.
 - **Fast node-id lookup also for large node ids.** The traversal kernels
   (components, BFS-based distances, diameter, betweenness, shortest paths,
   PageRank's neighbour table, community detection's working graph)
