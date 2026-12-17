@@ -1019,7 +1019,11 @@ namespace Threadle.Core.Analysis
             uint[] nodeIds = network.Nodeset.NodeIdArray;
             var nodeIndex = new Dictionary<uint, int>(nodeIds.Length);
             for (int i = 0; i < nodeIds.Length; i++) nodeIndex[nodeIds[i]] = i;
-            var fwd = GraphAlgorithms.BFSContext.Create(nodeIndex, nodeIds, one, dynTwo, statTwo, EdgeTraversal.Out);
+            // Translating scattered packed 1-mode neighbour ids costs one pass over all of them; a batch whose
+            // early-stopping searches visit far fewer edges than that keeps the per-edge lookup. Same test as above,
+            // against the number of neighbour entries instead of nodes.
+            bool translate = 8.0 * pairs.Count * averageDegree >= neighbourEntries;
+            var fwd = GraphAlgorithms.BFSContext.Create(nodeIndex, nodeIds, one, dynTwo, statTwo, EdgeTraversal.Out, translate);
             var bwd = fwd.WithTraversal(EdgeTraversal.In);
 
             System.Threading.Tasks.Parallel.For(0, pairs.Count, UserSettings.GetParallelOptions(),

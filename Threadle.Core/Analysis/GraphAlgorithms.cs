@@ -314,6 +314,9 @@ namespace Threadle.Core.Analysis
             internal readonly EdgeTraversal Traversal;
             internal readonly StaticTwoModeIndex[] TwoModesStatic;
 
+            /// <summary>Whether packed 1-mode neighbour ids may be translated for this command (see <see cref="TranslateNeighbours"/>).</summary>
+            internal readonly bool TranslateNeighbourIds;
+
             /// <summary>
             /// Parallel to <see cref="OneModes"/>: for a packed (static) 1-mode layer, direct access to its own
             /// CSR arrays; null for an unpacked layer, which is traversed via ILayerOneMode.VisitAlters as before.
@@ -376,8 +379,9 @@ namespace Threadle.Core.Analysis
                 internal int HyperedgeCount;
             }
 
-            private BFSContext(Dictionary<uint, int> nodeIndex, uint[] nodeIds, List<ILayerOneMode> oneModes, StaticOneModeIndex?[] oneModesStatic, int[]? directIndex, uint directBase, List<LayerTwoMode> twoModesDynamic, StaticTwoModeIndex[] twoModesStatic, EdgeTraversal traversal)
+            private BFSContext(Dictionary<uint, int> nodeIndex, uint[] nodeIds, List<ILayerOneMode> oneModes, StaticOneModeIndex?[] oneModesStatic, int[]? directIndex, uint directBase, List<LayerTwoMode> twoModesDynamic, StaticTwoModeIndex[] twoModesStatic, EdgeTraversal traversal, bool translateNeighbourIds)
             {
+                TranslateNeighbourIds = translateNeighbourIds;
                 DirectBase = directBase;
                 NodeIndex = nodeIndex;
                 NodeIds = nodeIds;
@@ -415,16 +419,20 @@ namespace Threadle.Core.Analysis
                         UseIn = directional && (traversal == EdgeTraversal.In || traversal == EdgeTraversal.Both)
                             && src.InOffsets != null && src.InNeighbors != null
                     };
-                    statics[li]!.Translate(NodeIndex, DirectIndex, DirectBase);
+                    if (TranslateNeighbourIds)
+                        statics[li]!.Translate(NodeIndex, DirectIndex, DirectBase);
                 }
-                return new BFSContext(NodeIndex, NodeIds, OneModes, statics, DirectIndex, DirectBase, TwoModesDynamic, TwoModesStatic, traversal);
+                return new BFSContext(NodeIndex, NodeIds, OneModes, statics, DirectIndex, DirectBase, TwoModesDynamic, TwoModesStatic, traversal, TranslateNeighbourIds);
             }
 
             /// <summary>
             /// Builds the context for one operation. <paramref name="nodeIndex"/> must map every id in
             /// <paramref name="nodeIds"/> to its position there (the same pair the plain BFS takes).
+            /// <paramref name="translateNeighbourIds"/> false keeps the per-edge id lookup for packed 1-mode layers
+            /// even when their ids are scattered: for callers whose traversals visit only a small part of the edges
+            /// (see <see cref="TranslateNeighbours"/>).
             /// </summary>
-            internal static BFSContext Create(Dictionary<uint, int> nodeIndex, uint[] nodeIds, List<ILayerOneMode> oneModes, List<LayerTwoMode> twoModesDynamic, List<LayerTwoModeStatic> twoModesStatic, EdgeTraversal traversal)
+            internal static BFSContext Create(Dictionary<uint, int> nodeIndex, uint[] nodeIds, List<ILayerOneMode> oneModes, List<LayerTwoMode> twoModesDynamic, List<LayerTwoModeStatic> twoModesStatic, EdgeTraversal traversal, bool translateNeighbourIds = true)
             {
                 int n = nodeIds.Length;
                 var statics = new StaticTwoModeIndex[twoModesStatic.Count];
@@ -499,10 +507,11 @@ namespace Threadle.Core.Analysis
                         UseOut = useOut,
                         UseIn = useIn
                     };
-                    oneModesStatic[li]!.Translate(nodeIndex, directIndex, directBase);
+                    if (translateNeighbourIds)
+                        oneModesStatic[li]!.Translate(nodeIndex, directIndex, directBase);
                 }
 
-                return new BFSContext(nodeIndex, nodeIds, oneModes, oneModesStatic, directIndex, directBase, twoModesDynamic, statics, traversal);
+                return new BFSContext(nodeIndex, nodeIds, oneModes, oneModesStatic, directIndex, directBase, twoModesDynamic, statics, traversal, translateNeighbourIds);
             }
         }
 
