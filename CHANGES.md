@@ -84,6 +84,49 @@
 
 ### New capability on existing commands
 
+- **`pagerank()` gained `projection` and `lowmemory`** (for 1.4.0). On 2-mode
+  layers PageRank ran on the binary projection through a table of every
+  node's distinct co-affiliates, whose memory grows with the number of
+  projected ties rather than with the layer (Washtenaw: ~1.8 GB peak for a
+  45 MB layer; Michigan: an estimated 57 GB and 14.2 billion entries, more
+  than one .NET array can hold).
+  - `projection` sets how 2-mode layers contribute: `'binary'` (default; each
+    distinct co-affiliate is one tie, today's behaviour), `'count'` (a tie
+    weighted by the number of shared hyperedges) or `'newman'` (weighted by
+    the sum over shared hyperedges of 1/(k − 1), k being the hyperedge's
+    size; Newman 2001). A 1-mode tie still has weight 1 (edge values are
+    ignored). With several layers, `'binary'` uses the union of distinct
+    alters; under `'count'` and `'newman'` weights and out-strengths add
+    across layers. A hyperedge's size k counts its distinct members in the
+    network's node set.
+  - `'count'` and `'newman'` never build a table: per iteration each
+    hyperedge sums its members' shares once and each member takes that sum
+    minus its own share, so time and memory are linear in the memberships.
+  - `lowmemory` sets how `'binary'` is computed: `'false'` builds the table
+    (today's code); `'true'` finds every node's distinct co-affiliates again
+    in every iteration (memory proportional to the node count per thread,
+    O(Σ k²) time per iteration); `'auto'` (default) counts the exact table
+    size first and builds the table if it fits in half of the memory still
+    available and in one array, otherwise works without it. Results are
+    identical either way (bit for bit). `lowmemory='false'` on a table too
+    large for one array fails with a message instead of overflowing.
+  - The response says which way was used, e.g. "PageRank: binary
+    projection, neighbour table (218.5 MB)" or "binary projection,
+    low-memory (table would need 57.0 GB, over the budget of 30.0 GB)".
+  - The defaults reproduce the previous scores exactly (compared bit for
+    bit against the previous build, packed and unpacked).
+  - 343,000 nodes in 127,000 households, workplaces and schools (3 packed
+    2-mode layers), 4 threads: binary with table 1.9 s and 239 MB above the
+    graph; binary low-memory 5.4 s and 65 MB; `'count'` 0.9 s and 80 MB;
+    `'newman'` 0.8 s and 82 MB.
+  - New test `PageRankProjectionTests.cs`: `'count'` and `'newman'` against
+    an independent weighted PageRank and against PageRank on
+    `projecttwomode()`'s count/newman layer; `'binary'` with and without the
+    table bit for bit, and `'auto'` switching when the budget is forced low;
+    1-mode/2-mode mixes, directed layers, dangling nodes, singleton
+    hyperedges, packed and unpacked, compact and scattered ids, nodes removed
+    after the layers were built, one vs four threads.
+
 - **`defineattr()` gained an optional `storage` argument** (`'sparse'` (default)
   or `'dense'`). Sparse attributes keep values per node, only for nodes that
   have them set — suited to register-style attributes that only a subset of
