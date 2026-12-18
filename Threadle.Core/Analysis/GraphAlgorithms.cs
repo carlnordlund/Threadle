@@ -315,7 +315,7 @@ namespace Threadle.Core.Analysis
             internal readonly StaticTwoModeIndex[] TwoModesStatic;
 
             /// <summary>Whether packed 1-mode neighbour ids may be translated for this command (see <see cref="TranslateNeighbours"/>).</summary>
-            internal readonly bool TranslateNeighbourIds;
+            internal bool TranslateNeighbourIds { get; private set; }
 
             /// <summary>
             /// Parallel to <see cref="OneModes"/>: for a packed (static) 1-mode layer, direct access to its own
@@ -423,6 +423,69 @@ namespace Threadle.Core.Analysis
                         statics[li]!.Translate(NodeIndex, DirectIndex, DirectBase);
                 }
                 return new BFSContext(NodeIndex, NodeIds, OneModes, statics, DirectIndex, DirectBase, TwoModesDynamic, TwoModesStatic, traversal, TranslateNeighbourIds);
+            }
+
+            /// <summary>
+            /// A context for a subset of this context's nodes (e.g. the largest component found with this one),
+            /// built as <see cref="Create"/> would, except that packed 1-mode layers' translated neighbour arrays
+            /// are taken over and renumbered in place (an array read per entry instead of a dictionary lookup, and
+            /// no second array of the same size). This context must not be used afterwards.
+            /// </summary>
+            internal BFSContext Rebase(Dictionary<uint, int> nodeIndex, uint[] nodeIds, List<ILayerOneMode> oneModes, List<LayerTwoMode> twoModesDynamic, List<LayerTwoModeStatic> twoModesStatic, EdgeTraversal traversal)
+            {
+                var ctx = Create(nodeIndex, nodeIds, oneModes, twoModesDynamic, twoModesStatic, traversal, translateNeighbourIds: false);
+                ctx.TranslateNeighbourIds = TranslateNeighbourIds;
+                if (!TranslateNeighbourIds)
+                    return ctx;
+                int[]? map = null;
+                for (int li = 0; li < ctx.OneModesStatic.Length; li++)
+                {
+                    var dst = ctx.OneModesStatic[li];
+                    if (dst == null) continue;
+                    int old = OneModes.FindIndex(l => ReferenceEquals(l, oneModes[li]));
+                    var src = old >= 0 ? OneModesStatic[old] : null;
+                    if (src != null && ((dst.UseOut && src.NeighborIdx != null) || (dst.UseIn && src.InNeighborIdx != null)))
+                    {
+                        if (map == null)
+                        {
+                            // old compact index -> new compact index (-1 if not in the subset)
+                            map = new int[NodeIds.Length];
+                            Array.Fill(map, -1);
+                            for (int i = 0; i < nodeIds.Length; i++)
+                                if (NodeIndex.TryGetValue(nodeIds[i], out int o))
+                                    map[o] = i;
+                        }
+                        if (dst.UseOut && src.NeighborIdx != null)
+                        {
+                            dst.NeighborIdx = Renumber(src.NeighborIdx, map);
+                            src.NeighborIdx = null;
+                        }
+                        if (dst.UseIn && src.InNeighborIdx != null)
+                        {
+                            dst.InNeighborIdx = Renumber(src.InNeighborIdx, map);
+                            src.InNeighborIdx = null;
+                        }
+                    }
+                    dst.Translate(nodeIndex, ctx.DirectIndex, ctx.DirectBase); // anything not taken over
+                }
+                return ctx;
+            }
+
+            /// <summary>Renumbers compact indices in place through <paramref name="map"/> (-1 stays -1), in parallel.</summary>
+            private static int[] Renumber(int[] indices, int[] map)
+            {
+                const int chunk = 1 << 16;
+                int chunks = (indices.Length + chunk - 1) / chunk;
+                System.Threading.Tasks.Parallel.For(0, chunks, Threadle.Core.Utilities.UserSettings.GetParallelOptions(), c =>
+                {
+                    int end = Math.Min(indices.Length, (c + 1) * chunk);
+                    for (int j = c * chunk; j < end; j++)
+                    {
+                        int v = indices[j];
+                        indices[j] = v >= 0 ? map[v] : -1;
+                    }
+                });
+                return indices;
             }
 
             /// <summary>
