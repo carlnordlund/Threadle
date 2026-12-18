@@ -105,6 +105,13 @@ public class NeighbourTranslationTests : IDisposable
         Add("eccentricity d both", Attr(net, id, "ec"));
         Add("diameter u", [Convert.ToDouble(Analyses.Diameter(net, "u", diameterOnly: true).Value!["Diameter"])]);
         Add("diameter d", [Convert.ToDouble(Analyses.Diameter(net, "d", diameterOnly: true).Value!["Diameter"])]);
+        // Full diameter (with average distance) and sampled diameter: the other two routes that take the
+        // components' translated arrays over for the largest component
+        var full = Analyses.Diameter(net, "u").Value!;
+        Add("diameter u full", [Convert.ToDouble(full["Diameter"]), Math.Round(Convert.ToDouble(full["AvgDistance"]), 6)]);
+        Misc.SetRandomSeed(5);
+        var sampled = Analyses.Diameter(net, "d", sampleSize: 40).Value!;
+        Add("diameter d sampled", sampled.Where(kv => kv.Value is int or long or double).OrderBy(kv => kv.Key).Select(kv => Math.Round(Convert.ToDouble(kv.Value), 6)));
         var idx = Indices().ToArray();
         var pairs = Enumerable.Range(0, 400).Select(k => (id(idx[(k * 37) % idx.Length]), id(idx[(k * 101 + 7) % idx.Length]))).ToList();
         foreach (var layers in new[] { new[] { "d" }, ["u", "x"] })
@@ -149,7 +156,9 @@ public class NeighbourTranslationTests : IDisposable
         var r = Run(scattered);
         // Betweenness sums can differ in the last bits across thread counts; compare everything else exactly
         for (int k = 0; k < reference.Count; k++)
-            if (!reference[k].StartsWith("betweenness") && !reference[k].StartsWith("closeness") && !reference[k].StartsWith("harmonic"))
+            // (sampled diameter draws its sources per thread: only reproducible single-threaded)
+            if (!reference[k].StartsWith("betweenness") && !reference[k].StartsWith("closeness") && !reference[k].StartsWith("harmonic")
+                && !reference[k].StartsWith("diameter d sampled"))
                 Assert.True(reference[k] == r[k], $"{r[k].Split(':')[0]} differs");
     }
 }

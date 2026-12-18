@@ -688,7 +688,7 @@ namespace Threadle.Core.Analysis
         /// </summary>
         internal static Dictionary<string, object> Diameter(uint[] nodeIds, ILayer layer, EdgeTraversal traversal, bool diameterOnly = false)
         {
-            uint[] component = LargestComponent(nodeIds, layer);
+            uint[] component = LargestComponent(nodeIds, layer, out var allNodesContext);
             int compSize = component.Length;
             var componentIndex = new Dictionary<uint, int>(component.Length);
             for (int i = 0; i < component.Length; i++) componentIndex[component[i]] = i;
@@ -706,14 +706,14 @@ namespace Threadle.Core.Analysis
 
                     if (effectivelySymmetric)
                     {
-                        diameterOnlyValue = DiameterExactSymmetric(component, componentIndex, oneModesFast, twoModesDynamicFast, twoModesStaticFast, traversal);
+                        diameterOnlyValue = DiameterExactSymmetric(component, componentIndex, oneModesFast, twoModesDynamicFast, twoModesStaticFast, traversal, allNodesContext);
                         algorithm = "iFUB+BoundingDiameters";
                     }
                     else
                     {
                         long maxDistFallback = 0;
                         var mergeLockFallback = new object();
-                        var bfsContextFallback = GraphAlgorithms.BFSContext.Create(componentIndex, component, oneModesFast, twoModesDynamicFast, twoModesStaticFast, traversal);
+                        var bfsContextFallback = allNodesContext.Rebase(componentIndex, component, oneModesFast, twoModesDynamicFast, twoModesStaticFast, traversal);
                         System.Threading.Tasks.Parallel.For(0, component.Length, UserSettings.GetParallelOptions(),
                             () => (Max: 0L, Scratch: new GraphAlgorithms.BFSScratch()),
                             (i, loopState, local) =>
@@ -753,7 +753,7 @@ namespace Threadle.Core.Analysis
             {
                 GraphAlgorithms.SplitLayers([layer], out var oneModes, out var twoModesDynamic, out var twoModesStatic);
                 var mergeLock = new object();
-                var bfsContext = GraphAlgorithms.BFSContext.Create(componentIndex, component, oneModes, twoModesDynamic, twoModesStatic, traversal);
+                var bfsContext = allNodesContext.Rebase(componentIndex, component, oneModes, twoModesDynamic, twoModesStatic, traversal);
                 System.Threading.Tasks.Parallel.For(0, component.Length, UserSettings.GetParallelOptions(),
                     () => (Max: 0L, Sum: 0L, Pairs: 0L, Scratch: new GraphAlgorithms.BFSScratch()),
                     (i, loopState, local) =>
@@ -813,7 +813,7 @@ namespace Threadle.Core.Analysis
         /// </summary>
         internal static Dictionary<string, object> DiameterSampled(uint[] nodeIds, ILayer layer, EdgeTraversal traversal, int sampleSize, int numSweeps)
         {
-            uint[] component = LargestComponent(nodeIds, layer);
+            uint[] component = LargestComponent(nodeIds, layer, out var allNodesContext);
             int compSize = component.Length;
             var componentIndex = new Dictionary<uint, int>(component.Length);
             for (int i = 0; i < component.Length; i++) componentIndex[component[i]] = i;
@@ -843,7 +843,7 @@ namespace Threadle.Core.Analysis
             var perSourceMeans = new double[sources.Length];
             if (sources.Length > 0)
             {
-                var bfsContext = GraphAlgorithms.BFSContext.Create(componentIndex, component, oneModes, twoModesDynamic, twoModesStatic, traversal);
+                var bfsContext = allNodesContext.Rebase(componentIndex, component, oneModes, twoModesDynamic, twoModesStatic, traversal);
                 System.Threading.Tasks.Parallel.For(0, sources.Length, UserSettings.GetParallelOptions(),
                     () => new GraphAlgorithms.BFSScratch(),
                     (i, loopState, scratch) =>
@@ -894,12 +894,20 @@ namespace Threadle.Core.Analysis
         /// DiameterSampled to the giant component, since diameter and average distance are only
         /// meaningful within a connected set of nodes.
         /// </summary>
-        private static uint[] LargestComponent(uint[] nodeIds, ILayer layer)
+        private static uint[] LargestComponent(uint[] nodeIds, ILayer layer) => LargestComponent(nodeIds, layer, out _);
+
+        /// <summary>
+        /// As <see cref="LargestComponent(uint[], ILayer)"/>, also returning the context the components were found
+        /// with, for <see cref="GraphAlgorithms.BFSContext.Rebase"/> onto the component (so that a translated
+        /// neighbour array is renumbered instead of built again).
+        /// </summary>
+        private static uint[] LargestComponent(uint[] nodeIds, ILayer layer, out GraphAlgorithms.BFSContext allNodesContext)
         {
             GraphAlgorithms.SplitLayers([layer], out var oneModes, out var twoModesDynamic, out var twoModesStatic);
             var nodeIndex = new Dictionary<uint, int>(nodeIds.Length);
             for (int i = 0; i < nodeIds.Length; i++) nodeIndex[nodeIds[i]] = i;
             var context = GraphAlgorithms.BFSContext.Create(nodeIndex, nodeIds, oneModes, twoModesDynamic, twoModesStatic, EdgeTraversal.Both);
+            allNodesContext = context;
             var (order, starts, _) = GraphAlgorithms.ComponentsInOrder(context);
             // The first largest component, nodes in discovery order (as the previous per-seed BFS returned them)
             int best = 0;
@@ -957,12 +965,14 @@ namespace Threadle.Core.Analysis
         /// graphs where nearly all nodes have the same eccentricity. The combination costs at most about twice
         /// the better of the two.
         /// </summary>
-        private static long DiameterExactSymmetric(uint[] component, Dictionary<uint, int> componentIndex, List<ILayerOneMode> oneModes, List<LayerTwoMode> twoModesDynamic, List<LayerTwoModeStatic> twoModesStatic, EdgeTraversal traversal)
+        private static long DiameterExactSymmetric(uint[] component, Dictionary<uint, int> componentIndex, List<ILayerOneMode> oneModes, List<LayerTwoMode> twoModesDynamic, List<LayerTwoModeStatic> twoModesStatic, EdgeTraversal traversal, GraphAlgorithms.BFSContext? allNodesContext = null)
         {
             int n = component.Length;
             if (n <= 1)
                 return 0;
-            var context = GraphAlgorithms.BFSContext.Create(componentIndex, component, oneModes, twoModesDynamic, twoModesStatic, traversal);
+            var context = allNodesContext != null
+                ? allNodesContext.Rebase(componentIndex, component, oneModes, twoModesDynamic, twoModesStatic, traversal)
+                : GraphAlgorithms.BFSContext.Create(componentIndex, component, oneModes, twoModesDynamic, twoModesStatic, traversal);
 
             // Degree proxy for tie-breaking: number of neighbour entries
             var degree = new long[n];

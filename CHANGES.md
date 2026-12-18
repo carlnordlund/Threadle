@@ -276,6 +276,16 @@
     betweenness (40 sources) 8.4 s → 2.1 s (the same as with compact ids),
     exact diameter about 340 s → 35 s. The translation pass itself took
     0.07 s and 55 MB.
+  - `diameter()` first finds the largest component with a traversal over
+    all nodes, then measures the diameter with a second traversal limited to
+    that component. Each translated the layer, so two translated copies were
+    alive at the same time (Arrhenius: peak 3.4 GB above the graph). The
+    component traversal now takes over the first copy and renumbers it in
+    place to the component's numbering (`BFSContext.Rebase`), so only one
+    copy exists. Test network: peak above the graph 175 MB → 130 MB (one
+    copy is 46 MB), with the same diameter. `NeighbourTranslationTests.cs`
+    now also covers diameter on a whole undirected layer and sampled
+    diameter.
 - **Fast node-id lookup also for large node ids.** The traversal kernels
   (components, BFS-based distances, diameter, betweenness, shortest paths,
   PageRank's neighbour table, community detection's working graph)
