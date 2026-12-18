@@ -297,72 +297,126 @@ namespace Threadle.Core.Analysis
             return result;
         }
         /// <summary>
-        /// PageRank with teleportation. Precomputes unique projected out-neighbor lists once
-        /// (co-members deduplicated across hyperedges), then iterates until convergence.
-        /// Dangling nodes (no out-edges) distribute their mass uniformly to all nodes.
-        /// Both the precompute and each iteration's update are parallelized (up to 'maxthreads',
-        /// see 'setting()'): the precompute is embarrassingly parallel (each node writes only its
-        /// own disjoint output-index slot, no merge needed); the per-iteration update is a
-        /// scatter-add (each source node's share is added to every one of its targets), so it uses
-        /// the same thread-local-accumulator-merged-under-lock pattern as
-        /// AccumulateDistanceCentralitiesForSources - each thread accumulates into its own private
-        /// array, summed into the shared one once per thread's batch, not once per source. The
-        /// outer iteration loop itself stays sequential (each iteration needs the previous one's
-        /// fully-merged result). Floating-point summation is not associative, so a parallel run's
-        /// result can differ from a sequential one by rounding noise at the tolerance level, same
-        /// as any other parallel reduction in this codebase - not a behavior change in the
-        /// converged value.
+        /// Which way <see cref="PageRank"/> computes the binary projection of 2-mode layers: with a neighbour
+        /// table (<see cref="False"/>), on the fly without one (<see cref="True"/>), or the table when it fits
+        /// (<see cref="Auto"/>).
         /// </summary>
-        internal static Dictionary<uint, double> PageRank(uint[] nodeIds, List<ILayerOneMode> oneModes, List<LayerTwoMode> twoModesDynamic, List<LayerTwoModeStatic> twoModesStatic, double dampingFactor = 0.85, int maxIterations = 100, double tolerance = 1e-8)
+        internal enum PageRankLowMemory { Auto, True, False }
+
+        /// <summary>
+        /// Share of the memory still available that <see cref="PageRankLowMemory.Auto"/> lets the binary
+        /// neighbour table (and its transpose, for directed layers) take.
+        /// </summary>
+        internal static double PageRankTableMemoryShare = 0.5;
+
+        /// <summary>Test hook: when set, the memory budget in bytes for the binary neighbour table.</summary>
+        internal static long? PageRankTableBudgetOverride = null;
+
+        /// <summary>
+        /// PageRank with teleportation, on directed out-edges of 1-mode layers (edge values ignored) and on a
+        /// projection of 2-mode layers. Dangling nodes (no out-ties) distribute their mass uniformly to all
+        /// nodes. The outer iteration loop is sequential; each iteration is parallel over nodes and pulls
+        /// (sums its in-ties) in a fixed order, so the result does not depend on the number of threads.
+        /// <para><paramref name="projection"/>: 'binary' (each distinct co-affiliate or 1-mode alter is one tie,
+        /// united across layers), 'count' (a tie per shared hyperedge; weights add across layers) or 'newman'
+        /// (each shared hyperedge h adds 1/(k_h - 1); weights add across layers). A 1-mode tie has weight 1.</para>
+        /// <para>'binary' builds a table of each node's distinct out-neighbours (memory proportional to the
+        /// projected ties, O(sum of squared hyperedge sizes) once), or with <paramref name="lowMemory"/> finds
+        /// them again in every iteration (memory O(n) per thread, O(sum of squared hyperedge sizes) time per
+        /// iteration); identical results. 'count' and 'newman' never build a table: per iteration, each
+        /// hyperedge sums its members' shares once and each member takes that sum minus its own share,
+        /// linear in the memberships.</para>
+        /// </summary>
+        /// <returns>The scores, with a message saying which way they were computed; or a failure.</returns>
+        internal static OperationResult<Dictionary<uint, double>> PageRank(uint[] nodeIds, List<ILayerOneMode> oneModes, List<LayerTwoMode> twoModesDynamic, List<LayerTwoModeStatic> twoModesStatic,
+            double dampingFactor = 0.85, int maxIterations = 100, double tolerance = 1e-8,
+            ProjectionMethod projection = ProjectionMethod.Binary, PageRankLowMemory lowMemory = PageRankLowMemory.Auto)
         {
             int n = nodeIds.Length;
-            if (n == 0) return [];
+            if (n == 0) return OperationResult<Dictionary<uint, double>>.Ok([], "No nodes.");
 
-            // Build nodeId -> array-index map once (sequential setup, not the hot path) - mirrors
-            // EigenvectorCentrality's own array-based approach in this same file.
             var idx = new Dictionary<uint, int>(n);
             for (int i = 0; i < n; i++) idx[nodeIds[i]] = i;
-
-            // Out-neighbour table (distinct neighbours, the binary projection for 2-mode layers) as one CSR
-            // array, built in two passes over the same neighbour stream - count, then fill - with a reusable
-            // per-thread marker array for de-duplication, instead of a HashSet and an array per node.
-            var offsets = new int[n + 1];
             int[]? direct = GraphAlgorithms.BuildDirectIndex(nodeIds, out uint directBase);
-            System.Threading.Tasks.Parallel.For(0, n, UserSettings.GetParallelOptions(),
-                () => new PageRankNeighbourScratch(n, idx, direct, directBase),
-                (ui, loopState, sc) =>
-                {
-                    offsets[ui + 1] = sc.Collect(nodeIds[ui], ui, oneModes, twoModesDynamic, twoModesStatic, null, 0);
-                    return sc;
-                },
-                _ => { });
-            for (int i = 0; i < n; i++) offsets[i + 1] += offsets[i];
-            var neighbours = new int[offsets[n]];
-            System.Threading.Tasks.Parallel.For(0, n, UserSettings.GetParallelOptions(),
-                () => new PageRankNeighbourScratch(n, idx, direct, directBase),
-                (ui, loopState, sc) =>
-                {
-                    sc.Collect(nodeIds[ui], ui, oneModes, twoModesDynamic, twoModesStatic, neighbours, offsets[ui]);
-                    return sc;
-                },
-                _ => { });
 
-            // Pull-based iteration: each node sums the shares of the nodes pointing to it. For symmetric relations
-            // (undirected 1-mode layers, 2-mode co-membership) those are its own out-neighbours; otherwise the
-            // table is transposed once. No locks or per-thread n-sized buffers, and the summation order per node
-            // is fixed, so the result does not depend on the number of threads.
-            bool symmetric = oneModes.All(l => !l.IsDirectional);
-            int[] inOffsets = offsets, inNeighbours = neighbours;
-            if (!symmetric)
+            double[] pr;
+            string how;
+            if (projection == ProjectionMethod.Binary)
             {
-                inOffsets = new int[n + 1];
-                foreach (int v in neighbours) inOffsets[v + 1]++;
-                for (int i = 0; i < n; i++) inOffsets[i + 1] += inOffsets[i];
-                inNeighbours = new int[neighbours.Length];
-                var fill = (int[])inOffsets.Clone();
-                for (int u = 0; u < n; u++)
-                    for (int k = offsets[u]; k < offsets[u + 1]; k++)
-                        inNeighbours[fill[neighbours[k]]++] = u;
+                var r = PageRankBinary(nodeIds, idx, direct, directBase, oneModes, twoModesDynamic, twoModesStatic, dampingFactor, maxIterations, tolerance, lowMemory);
+                if (!r.Success) return OperationResult<Dictionary<uint, double>>.Fail(r.Code, r.Message);
+                pr = r.Value!;
+                how = r.Message;
+            }
+            else
+            {
+                pr = PageRankWeighted(nodeIds, idx, direct, directBase, oneModes, twoModesDynamic, twoModesStatic, dampingFactor, maxIterations, tolerance, projection == ProjectionMethod.Newman);
+                how = (projection == ProjectionMethod.Newman ? "newman" : "count") + " projection, linear in memberships";
+            }
+
+            var result = new Dictionary<uint, double>(n);
+            for (int i = 0; i < n; i++) result[nodeIds[i]] = pr[i];
+            return OperationResult<Dictionary<uint, double>>.Ok(result, how);
+        }
+
+        private static string FormatBytes(double bytes) =>
+            bytes >= 1e9 ? (bytes / 1e9).ToString("0.0", CultureInfo.InvariantCulture) + " GB"
+                         : (bytes / 1e6).ToString("0.0", CultureInfo.InvariantCulture) + " MB";
+
+        /// <summary>
+        /// The binary projection: each node's distinct out-neighbours (1-mode out-alters and 2-mode co-members,
+        /// united across layers). A count pass gives every node's out-degree and the exact table size; then
+        /// either the table is built (today's code) or each iteration finds the neighbours again.
+        /// </summary>
+        private static OperationResult<double[]> PageRankBinary(uint[] nodeIds, Dictionary<uint, int> idx, int[]? direct, uint directBase,
+            List<ILayerOneMode> oneModes, List<LayerTwoMode> twoModesDynamic, List<LayerTwoModeStatic> twoModesStatic,
+            double dampingFactor, int maxIterations, double tolerance, PageRankLowMemory lowMemory)
+        {
+            int n = nodeIds.Length;
+            // Count pass, with a reusable per-thread marker array for de-duplication
+            var deg = new int[n];
+            System.Threading.Tasks.Parallel.For(0, n, UserSettings.GetParallelOptions(),
+                () => new PageRankNeighbourScratch(n, idx, direct, directBase),
+                (ui, loopState, sc) =>
+                {
+                    deg[ui] = sc.Collect(nodeIds[ui], ui, EdgeTraversal.Out, oneModes, twoModesDynamic, twoModesStatic, null, 0);
+                    return sc;
+                },
+                _ => { });
+            long total = 0;
+            for (int i = 0; i < n; i++) total += deg[i];
+
+            // For symmetric relations (undirected 1-mode layers, 2-mode co-membership) a node's in-neighbours are
+            // its out-neighbours; otherwise the table is also transposed, which doubles it
+            bool symmetric = oneModes.All(l => !l.IsDirectional);
+            int copies = symmetric ? 1 : 2;
+            double tableBytes = copies * (4.0 * total + 4.0 * (n + 1));
+            bool fitsArray = total <= Array.MaxLength;
+            bool useTable;
+            string how;
+            switch (lowMemory)
+            {
+                case PageRankLowMemory.True:
+                    useTable = false;
+                    how = "binary projection, low-memory (lowmemory=true)";
+                    break;
+                case PageRankLowMemory.False:
+                    if (!fitsArray)
+                        return OperationResult<double[]>.Fail("TableTooLarge",
+                            $"The binary projection's neighbour table would have {total:N0} entries, more than one array can hold ({Array.MaxLength:N0}); use lowmemory='auto' or 'true'.");
+                    useTable = true;
+                    how = $"binary projection, neighbour table ({FormatBytes(tableBytes)})";
+                    break;
+                default:
+                    long budget = PageRankTableBudgetOverride
+                        ?? (long)(PageRankTableMemoryShare * Math.Max(0, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes - GC.GetTotalMemory(false)));
+                    useTable = fitsArray && tableBytes <= budget;
+                    how = useTable
+                        ? $"binary projection, neighbour table ({FormatBytes(tableBytes)})"
+                        : fitsArray
+                            ? $"binary projection, low-memory (table would need {FormatBytes(tableBytes)}, over the budget of {FormatBytes(budget)})"
+                            : $"binary projection, low-memory (table would need {total:N0} entries, more than one array can hold)";
+                    break;
             }
 
             double[] pr = new double[n];
@@ -371,21 +425,233 @@ namespace Threadle.Core.Analysis
             for (int i = 0; i < n; i++) pr[i] = 1.0 / n;
             double teleport = (1.0 - dampingFactor) / n;
 
+            int[] inOffsets = [], inNeighbours = [];
+            if (useTable)
+            {
+                var offsets = new int[n + 1];
+                for (int i = 0; i < n; i++) offsets[i + 1] = offsets[i] + deg[i];
+                var neighbours = new int[offsets[n]];
+                System.Threading.Tasks.Parallel.For(0, n, UserSettings.GetParallelOptions(),
+                    () => new PageRankNeighbourScratch(n, idx, direct, directBase),
+                    (ui, loopState, sc) =>
+                    {
+                        sc.Collect(nodeIds[ui], ui, EdgeTraversal.Out, oneModes, twoModesDynamic, twoModesStatic, neighbours, offsets[ui]);
+                        return sc;
+                    },
+                    _ => { });
+                inOffsets = offsets; inNeighbours = neighbours;
+                if (!symmetric)
+                {
+                    inOffsets = new int[n + 1];
+                    foreach (int v in neighbours) inOffsets[v + 1]++;
+                    for (int i = 0; i < n; i++) inOffsets[i + 1] += inOffsets[i];
+                    inNeighbours = new int[neighbours.Length];
+                    var fill = (int[])inOffsets.Clone();
+                    for (int u = 0; u < n; u++)
+                        for (int k = offsets[u]; k < offsets[u + 1]; k++)
+                            inNeighbours[fill[neighbours[k]]++] = u;
+                }
+            }
+            // Without the table, node v's in-neighbours are found again in every iteration: its distinct
+            // out-neighbours when symmetric (the same order the table would have), otherwise the distinct union of
+            // its 1-mode in-alters and 2-mode co-members, sorted to the transposed table's order (ascending)
+            EdgeTraversal gather = symmetric ? EdgeTraversal.Out : EdgeTraversal.In;
+
             for (int iter = 0; iter < maxIterations; iter++)
             {
                 double danglingSum = 0;
                 for (int u = 0; u < n; u++)
                 {
-                    int deg = offsets[u + 1] - offsets[u];
-                    if (deg == 0) { danglingSum += pr[u]; share[u] = 0; }
-                    else share[u] = dampingFactor * pr[u] / deg;
+                    if (deg[u] == 0) { danglingSum += pr[u]; share[u] = 0; }
+                    else share[u] = dampingFactor * pr[u] / deg[u];
                 }
                 double baseValue = teleport + dampingFactor * danglingSum / n;
+                if (useTable)
+                    System.Threading.Tasks.Parallel.For(0, n, UserSettings.GetParallelOptions(), v =>
+                    {
+                        double sum = 0;
+                        for (int k = inOffsets[v]; k < inOffsets[v + 1]; k++)
+                            sum += share[inNeighbours[k]];
+                        prNew[v] = baseValue + sum;
+                    });
+                else
+                    System.Threading.Tasks.Parallel.For(0, n, UserSettings.GetParallelOptions(),
+                        () => new PageRankNeighbourScratch(n, idx, direct, directBase, withBuffer: true),
+                        (v, loopState, sc) =>
+                        {
+                            int[] buf = sc.Buffer!;
+                            int cnt = sc.Collect(nodeIds[v], v, gather, oneModes, twoModesDynamic, twoModesStatic, buf, 0);
+                            if (!symmetric) Array.Sort(buf, 0, cnt);
+                            double sum = 0;
+                            for (int k = 0; k < cnt; k++)
+                                sum += share[buf[k]];
+                            prNew[v] = baseValue + sum;
+                            return sc;
+                        },
+                        _ => { });
+
+                double maxDiff = 0;
+                for (int i = 0; i < n; i++) maxDiff = Math.Max(maxDiff, Math.Abs(prNew[i] - pr[i]));
+                (pr, prNew) = (prNew, pr);
+                if (maxDiff < tolerance) break;
+            }
+            return OperationResult<double[]>.Ok(pr, how);
+        }
+
+        /// <summary>
+        /// One 2-mode layer as distinct members per hyperedge (only nodes in the node set) and each node's
+        /// hyperedges, with the hyperedge's tie weight under the 'count' or 'newman' projection.
+        /// </summary>
+        private sealed class PageRankHyperedges
+        {
+            internal int[] HOffsets = [], HMembers = [], NOffsets = [], NHyperedges = [];
+            internal double[] Weight = [];
+
+            internal static PageRankHyperedges Build(uint[] nodeIds, ILayerTwoMode layer, bool newman)
+            {
+                int n = nodeIds.Length;
+                var inc = CommunityFunctions.TwoModeIncidence.Build(nodeIds, layer);
+                int h = inc.HyperedgeOffsets.Length - 1;
+                var hOff = new int[h + 1];
+                var members = new int[inc.Members.Length];
+                var stamp = new int[n];
+                int pos = 0;
+                for (int he = 0; he < h; he++)
+                {
+                    int gen = he + 1;
+                    for (int j = inc.HyperedgeOffsets[he]; j < inc.HyperedgeOffsets[he + 1]; j++)
+                    {
+                        int m = inc.Members[j];
+                        if (m < 0 || stamp[m] == gen) continue;
+                        stamp[m] = gen;
+                        members[pos++] = m;
+                    }
+                    hOff[he + 1] = pos;
+                }
+                Array.Resize(ref members, pos);
+                var weight = new double[h];
+                for (int he = 0; he < h; he++)
+                {
+                    int k = hOff[he + 1] - hOff[he];
+                    weight[he] = k < 2 ? 0 : newman ? 1.0 / (k - 1) : 1.0;
+                }
+                var nOff = new int[n + 1];
+                for (int j = 0; j < pos; j++) nOff[members[j] + 1]++;
+                for (int i = 0; i < n; i++) nOff[i + 1] += nOff[i];
+                var nHe = new int[pos];
+                var fill = (int[])nOff.Clone();
+                for (int he = 0; he < h; he++)
+                    for (int j = hOff[he]; j < hOff[he + 1]; j++)
+                        nHe[fill[members[j]]++] = he;
+                return new PageRankHyperedges { HOffsets = hOff, HMembers = members, NOffsets = nOff, NHyperedges = nHe, Weight = weight };
+            }
+        }
+
+        /// <summary>
+        /// PageRank under the 'count' or 'newman' projection of 2-mode layers, without a neighbour table. Node
+        /// i's out-strength is its 1-mode out-degree (summed over layers) plus, per hyperedge h it is in,
+        /// w_h (k_h - 1): k_h - 1 for 'count', 1 for 'newman' (hyperedges with k_h >= 2). Per iteration, with
+        /// y_i = d r_i / s_i: Y_h = sum of y over h's members, and node j takes sum over its hyperedges of
+        /// w_h (Y_h - y_j), plus y_u for each 1-mode in-tie u -> j.
+        /// </summary>
+        private static double[] PageRankWeighted(uint[] nodeIds, Dictionary<uint, int> idx, int[]? direct, uint directBase,
+            List<ILayerOneMode> oneModes, List<LayerTwoMode> twoModesDynamic, List<LayerTwoModeStatic> twoModesStatic,
+            double dampingFactor, int maxIterations, double tolerance, bool newman)
+        {
+            int n = nodeIds.Length;
+            var layers = new List<PageRankHyperedges>();
+            foreach (var l in twoModesDynamic) layers.Add(PageRankHyperedges.Build(nodeIds, l, newman));
+            foreach (var l in twoModesStatic) layers.Add(PageRankHyperedges.Build(nodeIds, l, newman));
+
+            int IndexOf(uint v)
+            {
+                if (direct != null)
+                    return v - directBase < (uint)direct.Length ? direct[v - directBase] : -1;
+                return idx.TryGetValue(v, out int i) ? i : -1;
+            }
+
+            // 1-mode: out-degrees and in-ties (each layer's tie counted once per layer: weights add)
+            var strength = new double[n];
+            var inOffsets = new int[n + 1];
+            int[] inTies = [];
+            if (oneModes.Count > 0)
+            {
+                var outDeg = new int[n];
+                var inDeg = new int[n];
+                System.Threading.Tasks.Parallel.For(0, n, UserSettings.GetParallelOptions(), i =>
+                {
+                    int o = 0, c = 0;
+                    foreach (var layer in oneModes)
+                    {
+                        layer.VisitAlters(nodeIds[i], EdgeTraversal.Out, v => { if (IndexOf(v) >= 0) o++; });
+                        layer.VisitAlters(nodeIds[i], EdgeTraversal.In, v => { if (IndexOf(v) >= 0) c++; });
+                    }
+                    outDeg[i] = o;
+                    inDeg[i] = c;
+                });
+                for (int i = 0; i < n; i++) { inOffsets[i + 1] = inOffsets[i] + inDeg[i]; strength[i] = outDeg[i]; }
+                inTies = new int[inOffsets[n]];
+                System.Threading.Tasks.Parallel.For(0, n, UserSettings.GetParallelOptions(), i =>
+                {
+                    int p = inOffsets[i];
+                    foreach (var layer in oneModes)
+                        layer.VisitAlters(nodeIds[i], EdgeTraversal.In, v => { int vi = IndexOf(v); if (vi >= 0) inTies[p++] = vi; });
+                });
+            }
+            foreach (var L in layers)
+                for (int i = 0; i < n; i++)
+                    for (int k = L.NOffsets[i]; k < L.NOffsets[i + 1]; k++)
+                    {
+                        int he = L.NHyperedges[k];
+                        int size = L.HOffsets[he + 1] - L.HOffsets[he];
+                        if (size >= 2) strength[i] += newman ? 1.0 : size - 1;
+                    }
+
+            double[] pr = new double[n];
+            double[] prNew = new double[n];
+            double[] y = new double[n];
+            var hSum = layers.Select(L => new double[L.Weight.Length]).ToArray();
+            for (int i = 0; i < n; i++) pr[i] = 1.0 / n;
+            double teleport = (1.0 - dampingFactor) / n;
+
+            for (int iter = 0; iter < maxIterations; iter++)
+            {
+                double danglingSum = 0;
+                for (int i = 0; i < n; i++)
+                {
+                    if (strength[i] == 0) { danglingSum += pr[i]; y[i] = 0; }
+                    else y[i] = dampingFactor * pr[i] / strength[i];
+                }
+                double baseValue = teleport + dampingFactor * danglingSum / n;
+                for (int li = 0; li < layers.Count; li++)
+                {
+                    var L = layers[li];
+                    var Y = hSum[li];
+                    System.Threading.Tasks.Parallel.For(0, Y.Length, UserSettings.GetParallelOptions(), he =>
+                    {
+                        double sum = 0;
+                        for (int j = L.HOffsets[he]; j < L.HOffsets[he + 1]; j++)
+                            sum += y[L.HMembers[j]];
+                        Y[he] = sum;
+                    });
+                }
                 System.Threading.Tasks.Parallel.For(0, n, UserSettings.GetParallelOptions(), v =>
                 {
                     double sum = 0;
                     for (int k = inOffsets[v]; k < inOffsets[v + 1]; k++)
-                        sum += share[inNeighbours[k]];
+                        sum += y[inTies[k]];
+                    double yv = y[v];
+                    for (int li = 0; li < layers.Count; li++)
+                    {
+                        var L = layers[li];
+                        var Y = hSum[li];
+                        for (int k = L.NOffsets[v]; k < L.NOffsets[v + 1]; k++)
+                        {
+                            int he = L.NHyperedges[k];
+                            double w = L.Weight[he];
+                            if (w != 0) sum += w * (Y[he] - yv);
+                        }
+                    }
                     prNew[v] = baseValue + sum;
                 });
 
@@ -394,17 +660,14 @@ namespace Threadle.Core.Analysis
                 (pr, prNew) = (prNew, pr);
                 if (maxDiff < tolerance) break;
             }
-
-            var result = new Dictionary<uint, double>(n);
-            for (int i = 0; i < n; i++) result[nodeIds[i]] = pr[i];
-            return result;
+            return pr;
         }
 
 
         /// <summary>
-        /// Per-thread helper for PageRank's neighbour table: collects a node's distinct out-neighbours (1-mode
-        /// layers via VisitAlters, 2-mode co-members excluding the node itself), counting them or writing them
-        /// to the table, with a generation-stamped marker array for de-duplication.
+        /// Per-thread helper for PageRank's binary projection: collects a node's distinct neighbours (1-mode
+        /// layers via VisitAlters in the given direction, 2-mode co-members excluding the node itself), counting
+        /// them or writing them to a table or buffer, with a generation-stamped marker array for de-duplication.
         /// </summary>
         private sealed class PageRankNeighbourScratch
         {
@@ -419,13 +682,17 @@ namespace Threadle.Core.Analysis
             private readonly int[]? _direct;
             private readonly uint _directBase;
 
-            internal PageRankNeighbourScratch(int n, Dictionary<uint, int> idx, int[]? direct, uint directBase)
+            /// <summary>Room for one node's distinct neighbours (at most n), for the low-memory path.</summary>
+            internal readonly int[]? Buffer;
+
+            internal PageRankNeighbourScratch(int n, Dictionary<uint, int> idx, int[]? direct, uint directBase, bool withBuffer = false)
             {
                 _stamp = new int[n];
                 _idx = idx;
                 _direct = direct;
                 _directBase = directBase;
                 _visit = v => { int vi = IndexOf(v); if (vi >= 0) Add(vi); };
+                if (withBuffer) Buffer = new int[n];
             }
 
             private int IndexOf(uint v)
@@ -443,12 +710,12 @@ namespace Threadle.Core.Analysis
                 _count++;
             }
 
-            internal int Collect(uint u, int ui, List<ILayerOneMode> oneModes, List<LayerTwoMode> twoModesDynamic, List<LayerTwoModeStatic> twoModesStatic, int[]? target, int pos)
+            internal int Collect(uint u, int ui, EdgeTraversal oneModeDirection, List<ILayerOneMode> oneModes, List<LayerTwoMode> twoModesDynamic, List<LayerTwoModeStatic> twoModesStatic, int[]? target, int pos)
             {
                 if (++_gen == int.MaxValue) { Array.Clear(_stamp); _gen = 1; }
                 _count = 0; _target = target; _pos = pos;
                 foreach (var layer in oneModes)
-                    layer.VisitAlters(u, EdgeTraversal.Out, _visit);
+                    layer.VisitAlters(u, oneModeDirection, _visit);
                 foreach (var layer in twoModesDynamic)
                 {
                     var hec = layer.GetNonEmptyHyperedgeCollection(u);

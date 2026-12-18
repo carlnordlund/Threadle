@@ -757,19 +757,36 @@ namespace Threadle.Core.Analysis
         }
 
         /// <summary>
-        /// Calculates PageRank scores. Precomputes projected out-neighbor lists (deduplicated),
-        /// handles dangling nodes, and iterates until convergence. Default damping factor 0.85.
+        /// Calculates PageRank scores on directed out-edges of 1-mode layers and a projection of 2-mode
+        /// layers, handles dangling nodes, and iterates until convergence. Default damping factor 0.85.
+        /// 'projection' sets how 2-mode layers contribute: 'binary' (default; each distinct co-affiliate
+        /// is one tie), 'count' (one tie per shared hyperedge) or 'newman' (1/(k-1) per shared hyperedge
+        /// of size k). 'lowMemory' sets how 'binary' is computed: "auto" (default; the neighbour table if
+        /// it fits in memory, else on the fly), "true" (on the fly) or "false" (the table). The returned
+        /// message says which way was used.
         /// </summary>
-        public static OperationResult PageRank(Network network, string[]? layerNames, string? attrName = null, double dampingFactor = 0.85, int maxIterations = 100, double tolerance = 1e-8)
+        public static OperationResult PageRank(Network network, string[]? layerNames, string? attrName = null, double dampingFactor = 0.85, int maxIterations = 100, double tolerance = 1e-8,
+            ProjectionMethod projection = ProjectionMethod.Binary, string lowMemory = "auto")
         {
             if (!TryResolveLayers(network, layerNames, out var one, out var dynTwo, out var statTwo, out var err))
                 return err!;
+            CentralityFunctions.PageRankLowMemory mode;
+            switch ((lowMemory ?? "auto").Trim().ToLowerInvariant())
+            {
+                case "auto": mode = CentralityFunctions.PageRankLowMemory.Auto; break;
+                case "true": mode = CentralityFunctions.PageRankLowMemory.True; break;
+                case "false": mode = CentralityFunctions.PageRankLowMemory.False; break;
+                default: return OperationResult.Fail("InvalidArgument", $"lowmemory must be 'auto', 'true' or 'false', not '{lowMemory}'.");
+            }
 
             uint[] nodeIds = network.Nodeset.NodeIdArray;
-            var scores = CentralityFunctions.PageRank(nodeIds, one, dynTwo, statTwo, dampingFactor, maxIterations, tolerance);
+            var scores = CentralityFunctions.PageRank(nodeIds, one, dynTwo, statTwo, dampingFactor, maxIterations, tolerance, projection, mode);
+            if (!scores.Success)
+                return OperationResult.Fail(scores.Code, scores.Message);
 
             attrName = string.IsNullOrEmpty(attrName) ? "pagerank" : attrName;
-            return network.Nodeset.DefineAndSetNodeAttributeValues(attrName, scores, NodeAttributeType.Float);
+            var stored = network.Nodeset.DefineAndSetNodeAttributeValues(attrName, scores.Value!, NodeAttributeType.Float);
+            return stored.Success ? OperationResult.Ok($"PageRank: {scores.Message}. {stored.Message}") : stored;
         }
 
         /// <summary>
