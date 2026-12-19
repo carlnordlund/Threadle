@@ -84,7 +84,7 @@
 
 ### New capability on existing commands
 
-- **`pagerank()` gained `projection` and `lowmemory`** (for 1.4.0). On 2-mode
+- **`pagerank()` gained `projection` and `lowmemory`**. On 2-mode
   layers PageRank ran on the binary projection through a table of every
   node's distinct co-affiliates, whose memory grows with the number of
   projected ties rather than with the layer (Washtenaw: ~1.8 GB peak for a
@@ -295,7 +295,7 @@
 
 ### Performance
 
-- **Parallel `degree()` on 2-mode layers** (for 1.4.0). A node's 2-mode
+- **Parallel `degree()` on 2-mode layers**. A node's 2-mode
   degree is its number of distinct co-affiliates. It was computed one node
   at a time on a single thread, each node building a set of its
   co-affiliates and copying it to an array only to count it (Michigan,
@@ -610,15 +610,12 @@
 - **`pagerank()`** is now parallelized (up to `maxthreads`, see `setting()`), same as
   `betweennesscentrality()`/`closenesscentrality()`/`harmoniccentrality()` already
   were — it was the one centrality measure (besides `eigenvectorcentrality()`) with no
-  parallel construct anywhere. Both the one-time out-neighbor precompute (each node
-  writes only its own disjoint output slot, no merge needed) and the per-iteration
-  update (a scatter-add, using the same thread-local-accumulator-merged-under-lock
-  pattern the other centralities already use) are parallelized; the outer iteration
-  loop itself stays sequential, since each iteration needs the previous one's fully-
-  merged result. No behavior change in the converged value — floating-point summation
-  order can differ slightly between a sequential and parallel run, same as any other
-  parallel reduction in this codebase, but this doesn't change the result beyond
-  ordinary floating-point rounding.
+  parallel construct anywhere. Both the one-time neighbour table and each iteration
+  run across threads; the outer iteration loop itself stays sequential, since each
+  iteration needs the previous one's complete result. Iterations are pull-based
+  (each node sums the shares of the nodes pointing to it), with no locks or
+  per-thread buffers, so the result does not depend on the number of threads (see
+  "`pagerank()` scales with threads and uses less memory" above).
 
 ### Internal cleanup
 
@@ -652,6 +649,28 @@
   implementation file for both.
 
 ### Fixes
+
+- **Network TSV files: layer headers are read strictly, and empty layers and
+  hyperedge names with ':' load correctly.** Four ways the reader could
+  silently give a different network than the file described:
+  - An empty 2-mode layer (or an empty 1-mode layer before a 2-mode one)
+    saved to TSV came back as the other layer type: Threadle writes each
+    layer's `LayerMode:` line before its `LayerName:` line, and an empty
+    layer took the next layer's `LayerMode:`. Each layer now keeps its own.
+  - A hyperedge whose name contains ':' (`school:12`, `08:00-09:00`) was read
+    as an unknown header line and dropped. Only `LayerMode:`,
+    `Directionality:`, `ValueType:` and `Selfties:` are header lines now;
+    anything else in a 2-mode layer is a hyperedge.
+  - A header value other than the expected ones (`LayerMode: 3`,
+    `Directionality: direkted`, `ValueType: weighted`, `Selfties: yes`) was
+    read as the default (1-mode, undirected, binary, no selfties). Loading now
+    fails with the key, the value and the line number. Values are still
+    case-insensitive.
+  - A layer without some header lines took those settings from the previous
+    layer (e.g. a layer after a 2-mode layer, without `LayerMode:`, became
+    2-mode). Missing lines now give the defaults.
+  Files written by Threadle are unaffected apart from the empty-layer case; the
+  bundled examples load identically. New tests: `TsvLayerHeaderTests.cs`.
 
 - **`getrandomalter()` and `rwfpt()` on a single 2-mode layer, unweighted, now
   pick each co-member equally often.** With exactly one 2-mode layer in use and
@@ -724,8 +743,9 @@
   always advertised the singular `constraint(...)`, which didn't actually
   work. The collision was only ever about the C# *type* name, not the
   dispatch *string*, so the key is now simply `"constraint"`, matching the
-  class, the `Syntax` string, and every other command's convention. (No
-  real users depend on `constraints(...)` yet, since this hasn't shipped.)
+  class, the `Syntax` string, and every other command's convention. 1.3.0
+  shipped with the plural key, so scripts that call `constraints(...)` must
+  now use `constraint(...)`.
 
 ### Deliberately out of scope
 
@@ -743,14 +763,6 @@
   total, no pair enumeration needed. Identified and verified sound, but deliberately
   deferred past this freeze, since it would be a new quantity (weighted node
   strength), not a faster version of the existing distinct-alter-count degree.
-- **`pagerank()`** stays binary-only (deduplicated transition structure) on a
-  2-mode layer for now. A `count` (shared-hyperedge-weighted) variant could use the
-  same per-hyperedge closed form `eigenvectorcentrality()` already uses — within
-  one hyperedge, each member's incoming-mass contribution is one scalar sum over
-  that hyperedge's members, minus its own term, genuinely O(sum of hyperedge sizes)
-  per iteration. Identified and verified sound, but deliberately deferred past this
-  freeze, since it would be a genuinely different weighted-PageRank variant, not
-  the same quantity computed faster.
 - **`smallworldcoefficient()`** stays 1-mode only: it depends on both
   `clusteringcoefficient()` (above) and `rewire()`'s null model, which has no defined
   2-mode (degree-preserving affiliation-swap) analogue.
