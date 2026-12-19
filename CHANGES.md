@@ -295,6 +295,35 @@
 
 ### Performance
 
+- **Parallel `degree()` on 2-mode layers** (for 1.4.0). A node's 2-mode
+  degree is its number of distinct co-affiliates. It was computed one node
+  at a time on a single thread, each node building a set of its
+  co-affiliates and copying it to an array only to count it (Michigan,
+  packed: about 280 s at any thread count). Now the layer's hyperedges are
+  first copied into the command's compact node numbering (hyperedge →
+  members, node → hyperedges, as int arrays, about 8 bytes per
+  membership), and each node's distinct co-members are counted with a
+  per-thread marker array, in parallel over nodes (up to `maxthreads`, in
+  dynamic chunks since the work per node varies widely). The cost class is
+  unchanged, O(Σ squared hyperedge sizes) in total; memory is 4 bytes per
+  node per thread for the markers.
+  - Results are identical, for every node and any thread count, including
+    member ids no longer in the nodeset (possible only after removing a node
+    from the nodeset alone), which are still counted once.
+  - The same routine now also gives the degrees used by
+    `degreeassortativity()` and the exact counts in `dyadcensus()` and
+    `density(samplesize=0)` on 2-mode layers. Sampled `density()` and
+    single-node lookups are unchanged.
+  - 343,000 nodes in 127,000 households, workplaces and schools (one 2-mode
+    layer), previous build (1 thread) → now at 1 / 4 threads: packed,
+    compact ids 1.23 s → 0.25 / 0.07 s; packed, scattered ids 1.57 s →
+    0.35 / 0.14 s; unpacked 2.05 s → 0.25 / 0.19 s.
+  - New test `TwoModeDegreeTests.cs`: the degree equals the distinct-alter
+    count for every node, packed and unpacked, compact and scattered ids, 1
+    and 4 threads, with isolates, singleton hyperedges, a pair sharing three
+    hyperedges, a node listed twice in a hyperedge and ids removed from the
+    nodeset; `dyadcensus()`, exact `density()` and `degreeassortativity()`
+    give the same results as from those counts.
 - **Fast traversal also for widely scattered node ids.** When node ids are
   spread too thinly for the direct-address array (for example a county's
   residents keeping statewide person ids: 343,000 ids spread over 818
