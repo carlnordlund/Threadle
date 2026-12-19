@@ -223,6 +223,147 @@ namespace Threadle.Core.Analysis
 
         /// <summary>See <see cref="BuildDirectIndex"/>.</summary>
         internal const int DirectIndexMaxSlotsPerNode = 32;
+
+        /// <summary>
+        /// Every node's number of distinct co-members on a 2-mode layer (the binary projection's degree, the node
+        /// itself excluded): exactly <c>layer.GetNodeAlters(id).Length</c> for each id in <paramref name="nodeIds"/>,
+        /// but computed in parallel (up to 'maxthreads') and without a set or array per node. Used by degree(),
+        /// degreeassortativity(), dyadcensus() and exact density() on 2-mode layers.
+        /// <para>The layer's hyperedges are first copied into the command's compact numbering (hyperedge -> members,
+        /// node -> hyperedges, as int arrays: O(sum of hyperedge sizes) time, about 8 bytes per membership), so the
+        /// inner loop reads plain arrays instead of looking up a node id per member (a dictionary lookup when ids
+        /// are scattered). A member id outside <paramref name="nodeIds"/> (possible only when a node was removed
+        /// from the nodeset alone, not through removenode(), which also removes it from the layers) gets an index
+        /// past n, so it is still counted once, as GetNodeAlters counts it.</para>
+        /// <para>Then, per node, a thread-local stamp array marks the co-members already counted: stamp[j] == i
+        /// means j was counted for ego i. Each ego is handled by one thread, so the array never needs clearing.
+        /// O(sum of squared hyperedge sizes) in total, as before, now divided across threads; dynamic chunks,
+        /// because the work per node varies by orders of magnitude. Results do not depend on the thread count.
+        /// Memory: 4 bytes per node per thread for the stamps (at very large n, capping the thread count so that
+        /// this stays within a share of the available memory would be the next step; not done).</para>
+        /// </summary>
+        internal static int[] TwoModeDistinctDegrees(uint[] nodeIds, ILayerTwoMode layer)
+        {
+            int n = nodeIds.Length;
+            var degree = new int[n];
+            if (n == 0) return degree;
+
+            int[]? direct = BuildDirectIndex(nodeIds, out uint directBase);
+            Dictionary<uint, int>? nodeIndex = null;
+            if (direct == null)
+            {
+                nodeIndex = new Dictionary<uint, int>(n);
+                for (int i = 0; i < n; i++) nodeIndex[nodeIds[i]] = i;
+            }
+            int IndexOf(uint v)
+            {
+                if (direct != null)
+                    return v - directBase < (uint)direct.Length ? direct[v - directBase] : -1;
+                return nodeIndex!.TryGetValue(v, out int i) ? i : -1;
+            }
+            // Ids outside the node set: indices n, n+1, ... (one per distinct id), assigned sequentially
+            var outside = new Dictionary<uint, int>();
+            int Outside(uint v)
+            {
+                if (!outside.TryGetValue(v, out int x)) { x = n + outside.Count; outside[v] = x; }
+                return x;
+            }
+
+            int[] hOffsets, members, nOffsets, nHyperedges;
+            if (layer is LayerTwoModeStatic st)
+            {
+                int h = (int)st.NbrHyperedges;
+                hOffsets = new int[h + 1];
+                for (int he = 0; he < h; he++)
+                {
+                    st.GetHyperedgeRange(he, out int s, out int e);
+                    hOffsets[he + 1] = hOffsets[he] + (e - s);
+                }
+                members = new int[hOffsets[h]];
+                bool anyOutside = false;
+                System.Threading.Tasks.Parallel.For(0, h, Threadle.Core.Utilities.UserSettings.GetParallelOptions(), he =>
+                {
+                    st.GetHyperedgeRange(he, out int s, out int e);
+                    for (int j = s, k = hOffsets[he]; j < e; j++, k++)
+                        if ((members[k] = IndexOf(st.GetHyperedgeNodeAt(j))) < 0) anyOutside = true;
+                });
+                for (int he = 0; anyOutside && he < h; he++)
+                {
+                    st.GetHyperedgeRange(he, out int s, out _);
+                    for (int k = hOffsets[he], j = s; k < hOffsets[he + 1]; k++, j++)
+                        if (members[k] < 0) members[k] = Outside(st.GetHyperedgeNodeAt(j));
+                }
+                nOffsets = new int[n + 1];
+                for (int i = 0; i < n; i++)
+                    nOffsets[i + 1] = nOffsets[i] + (st.TryGetNodeHyperedgeRange(nodeIds[i], out int s, out int e) ? e - s : 0);
+                nHyperedges = new int[nOffsets[n]];
+                System.Threading.Tasks.Parallel.For(0, n, Threadle.Core.Utilities.UserSettings.GetParallelOptions(), i =>
+                {
+                    if (!st.TryGetNodeHyperedgeRange(nodeIds[i], out int s, out int e)) return;
+                    for (int k = s, p = nOffsets[i]; k < e; k++, p++)
+                        nHyperedges[p] = st.GetNodeHyperedgeIndex(k);
+                });
+            }
+            else if (layer is LayerTwoMode dyn)
+            {
+                // Hyperedges numbered in the order nodes first reach them; members listed once per hyperedge
+                var heIndex = new Dictionary<Hyperedge, int>(ReferenceEqualityComparer.Instance);
+                var hOff = new List<int> { 0 };
+                var mem = new List<int>();
+                nOffsets = new int[n + 1];
+                var nHe = new List<int>();
+                for (int i = 0; i < n; i++)
+                {
+                    if (dyn.GetNonEmptyHyperedgeCollection(nodeIds[i]) is HyperedgeCollection hec)
+                        foreach (Hyperedge he in hec.HyperEdges)
+                        {
+                            if (!heIndex.TryGetValue(he, out int hIdx))
+                            {
+                                hIdx = heIndex.Count;
+                                heIndex[he] = hIdx;
+                                foreach (uint m in he.NodeIds)
+                                {
+                                    int mi = IndexOf(m);
+                                    mem.Add(mi >= 0 ? mi : Outside(m));
+                                }
+                                hOff.Add(mem.Count);
+                            }
+                            nHe.Add(hIdx);
+                        }
+                    nOffsets[i + 1] = nHe.Count;
+                }
+                hOffsets = hOff.ToArray();
+                members = mem.ToArray();
+                nHyperedges = nHe.ToArray();
+            }
+            else
+                throw new ArgumentException("Unknown 2-mode layer type.", nameof(layer));
+
+            int total = n + outside.Count;
+            const int chunk = 1024;
+            System.Threading.Tasks.Parallel.ForEach(System.Collections.Concurrent.Partitioner.Create(0, n, chunk), Threadle.Core.Utilities.UserSettings.GetParallelOptions(),
+                () => { var stamp = new int[total]; Array.Fill(stamp, -1); return stamp; },
+                (range, loopState, stamp) =>
+                {
+                    for (int i = range.Item1; i < range.Item2; i++)
+                    {
+                        int count = 0;
+                        for (int k = nOffsets[i]; k < nOffsets[i + 1]; k++)
+                        {
+                            int he = nHyperedges[k];
+                            for (int j = hOffsets[he], e = hOffsets[he + 1]; j < e; j++)
+                            {
+                                int m = members[j];
+                                if (m != i && stamp[m] != i) { stamp[m] = i; count++; }
+                            }
+                        }
+                        degree[i] = count;
+                    }
+                    return stamp;
+                },
+                _ => { });
+            return degree;
+        }
         private const int DirectIndexMinSlots = 1 << 20;
 
         /// <summary>When <see cref="TranslateNeighbours"/> translates a packed 1-mode layer's neighbour ids.</summary>

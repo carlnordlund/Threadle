@@ -310,8 +310,9 @@ namespace Threadle.Core.Analysis
         internal static double DegreeAssortativityTwoMode(uint[] nodeIds, ILayer layer, ProjectionMethod projection)
         {
             var degVals = new Dictionary<uint, double>(nodeIds.Length);
-            foreach (uint u in nodeIds)
-                degVals[u] = layer.GetNodeAlters(u, EdgeTraversal.Both).Length;
+            int[] degrees = GraphAlgorithms.TwoModeDistinctDegrees(nodeIds, (ILayerTwoMode)layer);
+            for (int i = 0; i < nodeIds.Length; i++)
+                degVals[nodeIds[i]] = degrees[i];
             return ContinuousAssortativityTwoMode(layer, degVals, degVals, nodeIds, projection);
         }
 
@@ -594,20 +595,20 @@ namespace Threadle.Core.Analysis
         /// node's binary projected degree (<see cref="ILayer.GetNodeAlters"/>'s distinct-alter
         /// count, matching degree()'s own 2-mode convention) is, by the handshake lemma, exactly
         /// twice the number of distinct pairs - exact, no sampling. NOT O(sum of hyperedge sizes),
-        /// though: GetNodeAlters re-scans a node's hyperedges from scratch on every call with no
-        /// cross-call memoization, so summing it over every node costs O(sum of hyperedge sizes
-        /// squared) - the same order as materializing a full binary projection, just never
-        /// persisted. This is inherent to needing every node's true *deduplicated* degree (the
-        /// same reason density()'s exact 2-mode path has this cost too), not a missed
-        /// optimization.
+        /// though: every node's distinct co-members must be found
+        /// (<see cref="GraphAlgorithms.TwoModeDistinctDegrees"/>, in parallel), which costs
+        /// O(sum of hyperedge sizes squared) in total - the same order as materializing a full
+        /// binary projection, just never persisted. This is inherent to needing every node's true
+        /// *deduplicated* degree (the same reason density()'s exact 2-mode path has this cost
+        /// too), not a missed optimization.
         /// </summary>
         internal static Dictionary<string, object> DyadCensusTwoMode(uint[] nodeIds, ILayer layer)
         {
             int n = nodeIds.Length;
             long totalDyads = (long)n * (n - 1) / 2;
             long sumDegree = 0;
-            foreach (uint id in nodeIds)
-                sumDegree += layer.GetNodeAlters(id, EdgeTraversal.Both).Length;
+            foreach (int d in GraphAlgorithms.TwoModeDistinctDegrees(nodeIds, (ILayerTwoMode)layer))
+                sumDegree += d;
             long M = sumDegree / 2;
             long N = totalDyads - M;
             return new Dictionary<string, object>

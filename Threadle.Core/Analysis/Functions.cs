@@ -34,16 +34,20 @@ namespace Threadle.Core.Analysis
         }
 
         /// <summary>
-        /// Calculates the degree centrality for a specific network and specific 2-mode layer.
+        /// Calculates the degree centrality for a specific network and specific 2-mode layer: each node's number of
+        /// distinct co-members (the binary projection's degree), in parallel - see
+        /// <see cref="GraphAlgorithms.TwoModeDistinctDegrees"/>.
         /// </summary>
         /// <param name="network">The Network structure.</param>
-        /// <param name="layerOneMode">The 2-mode layer object.</param>
-        /// <returns>Returns a dictionary with outdegree centrality measures by node id.</returns>
+        /// <param name="layerTwoMode">The 2-mode layer object.</param>
+        /// <returns>Returns a dictionary with degree centrality measures by node id.</returns>
         internal static Dictionary<uint, uint> DegreeCentrality(Network network, ILayerTwoMode layerTwoMode)
         {
-            Dictionary<uint, uint> degreeCentrality = [];
-            foreach (var nodeId in network.Nodeset.NodeIdArray)
-                degreeCentrality[nodeId] = (uint)layerTwoMode.GetNodeAlters(nodeId, EdgeTraversal.Both).Length;
+            uint[] nodeIds = network.Nodeset.NodeIdArray;
+            int[] degrees = GraphAlgorithms.TwoModeDistinctDegrees(nodeIds, layerTwoMode);
+            var degreeCentrality = new Dictionary<uint, uint>(nodeIds.Length);
+            for (int i = 0; i < nodeIds.Length; i++)
+                degreeCentrality[nodeIds[i]] = (uint)degrees[i];
             return degreeCentrality;
         }
 
@@ -73,7 +77,8 @@ namespace Threadle.Core.Analysis
         /// persisted. That cost is inherent to an exact *binary* (deduplicated) degree count -
         /// the same reason <see cref="NetworkLevelFunctions.DyadCensusTwoMode"/>'s exact Mutual
         /// count has this cost too - not a missed optimization, so a sampled default is kept here
-        /// specifically (sampleSize=0 still computes the exact value on request, at that real cost).
+        /// specifically (sampleSize=0 still computes the exact value on request, at that real cost,
+        /// through <see cref="GraphAlgorithms.TwoModeDistinctDegrees"/>, in parallel).
         /// </summary>
         /// <param name="network">The Network structure.</param>
         /// <param name="layer">The 2-mode layer object.</param>
@@ -90,8 +95,8 @@ namespace Threadle.Core.Analysis
             if (sampleSize <= 0 || sampleSize >= nbrNodes)
             {
                 ulong sumAllAlters = 0;
-                foreach (uint id in allNodeIds)
-                    sumAllAlters += (ulong)layer.GetNodeAlters(id, EdgeTraversal.Out).Length;
+                foreach (int d in GraphAlgorithms.TwoModeDistinctDegrees(allNodeIds, layer))
+                    sumAllAlters += (ulong)d;
                 return (double)sumAllAlters / nbrPotentialEdges;
             }
 
