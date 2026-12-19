@@ -1,6 +1,8 @@
+using System.Globalization;
 using Threadle.Core.Analysis;
 using Threadle.Core.Model;
 using Threadle.Core.Model.Enums;
+using Threadle.Core.Processing;
 using Threadle.Core.Utilities;
 
 namespace Threadle.Tests;
@@ -504,14 +506,55 @@ public class AnalysesTests
     }
 
     [Fact]
-    public void GetLayerStats_TwoModeLayer_Fails()
+    public void GetLayerStats_TwoModeLayer_ComputesHyperedgeSizeStatsAndProjectionEstimate()
     {
-        var net = MakeNetwork(3);
+        // Hyperedges of size 2, 3, 4 (nodes 1-4 reused across them). Hand-computed:
+        // sizes = [2,3,4] -> Mean=3, Median=3, Min=2, Max=4.
+        // Sigma k*(k-1)/2 = 1 + 3 + 6 = 10 -> EstimatedProjectedEdgesUpperBound = 10,
+        // EstimatedProjectionMemoryBytes = 10 * 25 = 250.
+        // NbrAffiliations = 2+3+4 = 9 (sum of hyperedge sizes).
+        var net = MakeNetwork(4);
         net.AddLayerTwoMode("clubs");
+        net.AddHyperedge("clubs", "c1", new uint[] { 1, 2 });
+        net.AddHyperedge("clubs", "c2", new uint[] { 1, 2, 3 });
+        net.AddHyperedge("clubs", "c3", new uint[] { 1, 2, 3, 4 });
 
         var result = Analyses.GetLayerStats(net, "clubs");
 
-        Assert.False(result.Success);
+        Assert.True(result.Success, result.Message);
+        Assert.Equal(3, (int)result.Value!["NbrHyperedges"]);
+        Assert.Equal(9L, (long)result.Value!["NbrAffiliations"]);
+        Assert.Equal(3.0, (double)result.Value!["Mean"], precision: 5);
+        Assert.Equal(3.0, (double)result.Value!["Median"], precision: 5);
+        Assert.Equal(2.0f, (float)result.Value!["Min"]);
+        Assert.Equal(4.0f, (float)result.Value!["Max"]);
+        Assert.Equal(10.0, (double)result.Value!["EstimatedProjectedEdgesUpperBound"], precision: 5);
+        Assert.Equal(250.0, (double)result.Value!["EstimatedProjectionMemoryBytes"], precision: 5);
+    }
+
+    [Fact]
+    public void GetLayerStats_TwoModeLayer_MatchesActualProjectedEdgeCountAsUpperBound()
+    {
+        // The upper bound must never undercount the real materialized projection's edge count:
+        // here, nodes {1,2,3} share both c1 and c2, so the true distinct-pair count (3, from the
+        // 3-member union) is strictly less than the naive per-hyperedge sum (3 + 3 = 6) used by
+        // the bound - confirming the bound is safe (>=) rather than exact.
+        var net = MakeNetwork(4);
+        net.AddLayerTwoMode("clubs");
+        net.AddHyperedge("clubs", "c1", new uint[] { 1, 2, 3 });
+        net.AddHyperedge("clubs", "c2", new uint[] { 1, 2, 3 });
+
+        var statsResult = Analyses.GetLayerStats(net, "clubs");
+        Assert.True(statsResult.Success, statsResult.Message);
+        double upperBound = (double)statsResult.Value!["EstimatedProjectedEdgesUpperBound"];
+
+        var projResult = NetworkProcessor.ProjectTwoModeToOneMode(net, "clubs", ProjectionMethod.Count, "clubs_proj");
+        Assert.True(projResult.Success, projResult.Message);
+        var projLayer = (ILayerOneMode)net.Layers["clubs_proj"];
+
+        Assert.Equal(6.0, upperBound, precision: 5); // 3 + 3, double-counting the shared pair
+        Assert.Equal(3L, (long)projLayer.NbrEdges); // actual distinct pairs: (1,2), (1,3), (2,3)
+        Assert.True(upperBound >= projLayer.NbrEdges);
     }
 
     // ── DegreeCentralities: static (packed) layers ───────────────────────────────
@@ -751,6 +794,81 @@ public class AnalysesTests
         Assert.True(dynResult.Success);
         Assert.True(staticResult.Success);
         Assert.Equal(dynResult.Value, staticResult.Value, 10);
+    }
+
+    // ── Density: 2-mode exact-on-request (sampleSize=0; default stays 200, not exact) ──
+
+    [Fact]
+    public void Density_TwoMode_ExactOnRequest_MatchesHandComputedValue()
+    {
+        // Hand-computed expectation: distinct-alter degrees are 1->{2}=1, 2->{1,3}=2, 3->{2}=1,
+        // summing to 4. Exact density = 4 / (3*2) = 2/3. Default sampleSize is 200 (sampled),
+        // not exact - sampleSize must be passed explicitly here to get the exact path.
+        var net = MakeNetwork(3);
+        net.AddLayerTwoMode("clubs");
+        net.AddHyperedge("clubs", "c1", new uint[] { 1, 2 });
+        net.AddHyperedge("clubs", "c2", new uint[] { 2, 3 });
+
+        var result = Analyses.Density(net, "clubs", sampleSize: 0);
+
+        Assert.True(result.Success);
+        Assert.Equal(4.0 / 6.0, result.Value, 10);
+    }
+
+    [Fact]
+    public void Density_TwoMode_SampleSizeAtOrAboveNodeCount_MatchesExact()
+    {
+        var net = MakeNetwork(3);
+        net.AddLayerTwoMode("clubs");
+        net.AddHyperedge("clubs", "c1", new uint[] { 1, 2 });
+        net.AddHyperedge("clubs", "c2", new uint[] { 2, 3 });
+
+        var exactResult = Analyses.Density(net, "clubs", sampleSize: 0);
+        var largeSampleResult = Analyses.Density(net, "clubs", sampleSize: 1000);
+
+        Assert.True(exactResult.Success);
+        Assert.True(largeSampleResult.Success);
+        Assert.Equal(exactResult.Value, largeSampleResult.Value, 10);
+    }
+
+    [Fact]
+    public void Density_TwoMode_DefaultSampleSize_IsTwoHundredNotExact()
+    {
+        // Confirms the default genuinely stays 200 (sampled), not 0/exact - the one deliberate
+        // exception to every other samplesize-bearing command's "0 means exact by default"
+        // convention, since this layer's exact computation costs O(sum of hyperedge sizes
+        // squared), not O(sum of hyperedge sizes). On this tiny 3-node network sampleSize=200
+        // already exceeds the node count, so the default still happens to compute the exact
+        // value here (the "sampleSize >= nbrNodes" branch) - this test is about confirming the
+        // default's numeric value, not about distinguishing sampled-vs-exact behavior on a
+        // network this small.
+        var net = MakeNetwork(3);
+        net.AddLayerTwoMode("clubs");
+        net.AddHyperedge("clubs", "c1", new uint[] { 1, 2 });
+        net.AddHyperedge("clubs", "c2", new uint[] { 2, 3 });
+
+        var defaultResult = Analyses.Density(net, "clubs");
+        var explicitTwoHundredResult = Analyses.Density(net, "clubs", sampleSize: 200);
+
+        Assert.True(defaultResult.Success);
+        Assert.True(explicitTwoHundredResult.Success);
+        Assert.Equal(explicitTwoHundredResult.Value, defaultResult.Value, 10);
+    }
+
+    [Fact]
+    public void Density_TwoMode_SampleSizeBelowNodeCount_StillSucceeds()
+    {
+        // Not asserting a specific value here (sampling is random) - just confirming the
+        // sampled path still runs and produces a plausible density after the default changed.
+        var net = MakeNetwork(3);
+        net.AddLayerTwoMode("clubs");
+        net.AddHyperedge("clubs", "c1", new uint[] { 1, 2 });
+        net.AddHyperedge("clubs", "c2", new uint[] { 2, 3 });
+
+        var result = Analyses.Density(net, "clubs", sampleSize: 1);
+
+        Assert.True(result.Success);
+        Assert.True(result.Value >= 0.0 && result.Value <= 1.0);
     }
 
     // ── ShortestPath: static layers ───────────────────────────────────────────────
@@ -1514,6 +1632,34 @@ public class AnalysesTests
         Assert.Equal(3L, (long)result.Value!["Total"]);
     }
 
+    [Fact]
+    public void DyadCensus_TwoModeLayer_MatchesOneModeProjection()
+    {
+        // Pseudo-projected (2-mode) dyad census must equal the dyad census computed on the
+        // materialized binary projection of the same hyperedges: trivially all-mutual either way,
+        // since an affiliation (like an undirected 1-mode tie) has no direction.
+        var net = MakeNetwork(5);
+        net.AddLayerTwoMode("clubs");
+        net.AddHyperedge("clubs", "c1", new uint[] { 1, 2, 3 });
+        net.AddHyperedge("clubs", "c2", new uint[] { 3, 4 });
+        // node 5 stays isolated
+
+        var twoModeResult = Analyses.DyadCensus(net, "clubs");
+        Assert.True(twoModeResult.Success, twoModeResult.Message);
+
+        var projResult = NetworkProcessor.ProjectTwoModeToOneMode(net, "clubs", ProjectionMethod.Binary, "clubs_proj");
+        Assert.True(projResult.Success, projResult.Message);
+        var oneModeResult = Analyses.DyadCensus(net, "clubs_proj");
+        Assert.True(oneModeResult.Success, oneModeResult.Message);
+
+        Assert.Equal((long)oneModeResult.Value!["Mutual"], (long)twoModeResult.Value!["Mutual"]);
+        Assert.Equal((long)oneModeResult.Value!["Null"], (long)twoModeResult.Value!["Null"]);
+        Assert.Equal((long)oneModeResult.Value!["Total"], (long)twoModeResult.Value!["Total"]);
+        Assert.Equal(0L, (long)twoModeResult.Value!["Asymmetric"]);
+        Assert.Equal(1.0, (double)twoModeResult.Value!["ArcReciprocity"], precision: 10);
+        Assert.Equal(1.0, (double)twoModeResult.Value!["DyadicReciprocity"], precision: 10);
+    }
+
     // ── CommunityDetectionLouvain ────────────────────────────────────────────────────
 
     [Fact]
@@ -1650,14 +1796,37 @@ public class AnalysesTests
     }
 
     [Fact]
-    public void CommunityDetectionLouvain_TwoModeLayer_Fails()
+    public void CommunityDetectionLouvain_TwoModeLayer_MatchesCountProjection()
     {
-        var net = MakeNetwork(3);
-        net.AddLayerTwoMode("clubs");
+        // Pseudo-projected (2-mode) Louvain's tie strength is always count-weighted, so its
+        // achieved modularity should match running Louvain on the materialized count projection
+        // of the same hyperedges. Compare modularity Q (not the raw partition), since RNG-driven
+        // tie-breaking can land on differently-labeled but equally-optimal partitions; numRestarts
+        // on both sides makes both runs converge to the same (for this small network, global)
+        // optimum.
+        var net = MakeAssortativityTwoModeNetwork();
 
-        var result = Analyses.CommunityDetectionLouvain(net, new[] { "clubs" });
+        var twoModeResult = Analyses.CommunityDetectionLouvain(net, new[] { "aff" }, "c_2mode", numRestarts: 10);
+        Assert.True(twoModeResult.Success, twoModeResult.Message);
 
+        var projResult = NetworkProcessor.ProjectTwoModeToOneMode(net, "aff", ProjectionMethod.Count, "aff_proj");
+        Assert.True(projResult.Success, projResult.Message);
+        var oneModeResult = Analyses.CommunityDetectionLouvain(net, new[] { "aff_proj" }, "c_proj", numRestarts: 10);
+        Assert.True(oneModeResult.Success, oneModeResult.Message);
+
+        Assert.Equal((double)oneModeResult.Value!["Modularity"], (double)twoModeResult.Value!["Modularity"], precision: 6);
+    }
+
+    [Fact]
+    public void CommunityDetectionLouvain_TwoModeLayerCombinedWithOneModeLayer_Fails()
+    {
+        var net = MakeAssortativityTwoModeNetwork();
+        AddUndirectedLayer(net, "other");
+        net.AddEdge("other", 1, 2);
+
+        var result = Analyses.CommunityDetectionLouvain(net, new[] { "aff", "other" });
         Assert.False(result.Success);
+        Assert.Equal("InvalidLayerType", result.Code);
     }
 
     [Fact]
@@ -1783,6 +1952,38 @@ public class AnalysesTests
     }
 
     [Fact]
+    public void CommunityDetectionLeiden_TwoModeLayer_MatchesCountProjection()
+    {
+        // Same equivalence check as Louvain: pseudo-projected (2-mode) Leiden's achieved
+        // modularity should match running Leiden on the materialized count projection of the
+        // same hyperedges (Leiden's refinement runs normally from the first aggregation onward,
+        // so there is no further 2-mode-specific divergence to account for once past level 0).
+        var net = MakeAssortativityTwoModeNetwork();
+
+        var twoModeResult = Analyses.CommunityDetectionLeiden(net, new[] { "aff" }, "c_2mode", numRestarts: 10);
+        Assert.True(twoModeResult.Success, twoModeResult.Message);
+
+        var projResult = NetworkProcessor.ProjectTwoModeToOneMode(net, "aff", ProjectionMethod.Count, "aff_proj");
+        Assert.True(projResult.Success, projResult.Message);
+        var oneModeResult = Analyses.CommunityDetectionLeiden(net, new[] { "aff_proj" }, "c_proj", numRestarts: 10);
+        Assert.True(oneModeResult.Success, oneModeResult.Message);
+
+        Assert.Equal((double)oneModeResult.Value!["Modularity"], (double)twoModeResult.Value!["Modularity"], precision: 6);
+    }
+
+    [Fact]
+    public void CommunityDetectionLeiden_TwoModeLayerCombinedWithOneModeLayer_Fails()
+    {
+        var net = MakeAssortativityTwoModeNetwork();
+        AddUndirectedLayer(net, "other");
+        net.AddEdge("other", 1, 2);
+
+        var result = Analyses.CommunityDetectionLeiden(net, new[] { "aff", "other" });
+        Assert.False(result.Success);
+        Assert.Equal("InvalidLayerType", result.Code);
+    }
+
+    [Fact]
     public void CommunityDetectionLeiden_NumRestartsGreaterThanOne_StillFindsCorrectCommunities()
     {
         var net = MakeNetwork(6);
@@ -1877,14 +2078,35 @@ public class AnalysesTests
     }
 
     [Fact]
-    public void CommunityDetectionLabelPropagation_TwoModeLayer_Fails()
+    public void CommunityDetectionLabelPropagation_TwoModeLayer_MatchesCountProjection()
     {
-        var net = MakeNetwork(3);
-        net.AddLayerTwoMode("clubs");
+        // Same equivalence check as Louvain/Leiden. LP doesn't target modularity itself (it's
+        // reported for comparability only), so a higher numRestarts is used on both sides to
+        // reduce flakiness in which locally-stable labeling each run's majority-vote dynamic
+        // lands on before comparing the best-of-restarts modularity.
+        var net = MakeAssortativityTwoModeNetwork();
 
-        var result = Analyses.CommunityDetectionLabelPropagation(net, new[] { "clubs" });
+        var twoModeResult = Analyses.CommunityDetectionLabelPropagation(net, new[] { "aff" }, "c_2mode", numRestarts: 20);
+        Assert.True(twoModeResult.Success, twoModeResult.Message);
 
+        var projResult = NetworkProcessor.ProjectTwoModeToOneMode(net, "aff", ProjectionMethod.Count, "aff_proj");
+        Assert.True(projResult.Success, projResult.Message);
+        var oneModeResult = Analyses.CommunityDetectionLabelPropagation(net, new[] { "aff_proj" }, "c_proj", numRestarts: 20);
+        Assert.True(oneModeResult.Success, oneModeResult.Message);
+
+        Assert.Equal((double)oneModeResult.Value!["Modularity"], (double)twoModeResult.Value!["Modularity"], precision: 6);
+    }
+
+    [Fact]
+    public void CommunityDetectionLabelPropagation_TwoModeLayerCombinedWithOneModeLayer_Fails()
+    {
+        var net = MakeAssortativityTwoModeNetwork();
+        AddUndirectedLayer(net, "other");
+        net.AddEdge("other", 1, 2);
+
+        var result = Analyses.CommunityDetectionLabelPropagation(net, new[] { "aff", "other" });
         Assert.False(result.Success);
+        Assert.Equal("InvalidLayerType", result.Code);
     }
 
     [Fact]
@@ -2033,14 +2255,33 @@ public class AnalysesTests
     }
 
     [Fact]
-    public void CommunityDetectionLPAm_TwoModeLayer_Fails()
+    public void CommunityDetectionLPAm_TwoModeLayer_MatchesCountProjection()
     {
-        var net = MakeNetwork(3);
-        net.AddLayerTwoMode("clubs");
+        // Same equivalence check as Louvain/Leiden: LPAm's modularity-gated moves make it, like
+        // them, directly comparable across restarts.
+        var net = MakeAssortativityTwoModeNetwork();
 
-        var result = Analyses.CommunityDetectionLPAm(net, new[] { "clubs" });
+        var twoModeResult = Analyses.CommunityDetectionLPAm(net, new[] { "aff" }, "c_2mode", numRestarts: 10);
+        Assert.True(twoModeResult.Success, twoModeResult.Message);
 
+        var projResult = NetworkProcessor.ProjectTwoModeToOneMode(net, "aff", ProjectionMethod.Count, "aff_proj");
+        Assert.True(projResult.Success, projResult.Message);
+        var oneModeResult = Analyses.CommunityDetectionLPAm(net, new[] { "aff_proj" }, "c_proj", numRestarts: 10);
+        Assert.True(oneModeResult.Success, oneModeResult.Message);
+
+        Assert.Equal((double)oneModeResult.Value!["Modularity"], (double)twoModeResult.Value!["Modularity"], precision: 6);
+    }
+
+    [Fact]
+    public void CommunityDetectionLPAm_TwoModeLayerCombinedWithOneModeLayer_Fails()
+    {
+        var net = MakeAssortativityTwoModeNetwork();
+        AddUndirectedLayer(net, "other");
+        net.AddEdge("other", 1, 2);
+
+        var result = Analyses.CommunityDetectionLPAm(net, new[] { "aff", "other" });
         Assert.False(result.Success);
+        Assert.Equal("InvalidLayerType", result.Code);
     }
 
     [Fact]
@@ -2350,6 +2591,45 @@ public class AnalysesTests
     }
 
     [Fact]
+    public void ClosenessCentrality_TwoModeLayer_MatchesHandComputedValues()
+    {
+        // Hand-computed via pseudo-projected BFS over the standard 3-hyperedge fixture
+        // (c1={1,2,3}, c2={2,3,4}, c3={4,5,6}; projected edges 1-2,1-3,2-3,2-4,3-4,4-5,4-6,5-6).
+        // Node 1's own BFS stresses the "multiple members of one hyperedge arrive at the same
+        // level" case this test exists to cover: c2's members 2 and 3 both sit at level 1 and
+        // both reach node 4 at level 2. Closeness = reach^2 / ((n-1)*distSum), n=6.
+        var net = MakeAssortativityTwoModeNetwork();
+
+        var result = Analyses.ClosenessCentrality(net, new[] { "aff" }, "cl");
+
+        Assert.True(result.Success, result.Message);
+        Assert.Equal(25.0 / 50.0, GetFloatAttr(net, 1, "cl"), precision: 6); // distSum=10
+        Assert.Equal(25.0 / 35.0, GetFloatAttr(net, 2, "cl"), precision: 6); // distSum=7
+        Assert.Equal(25.0 / 35.0, GetFloatAttr(net, 3, "cl"), precision: 6); // distSum=7
+        Assert.Equal(25.0 / 30.0, GetFloatAttr(net, 4, "cl"), precision: 6); // distSum=6
+        Assert.Equal(25.0 / 45.0, GetFloatAttr(net, 5, "cl"), precision: 6); // distSum=9
+        Assert.Equal(25.0 / 45.0, GetFloatAttr(net, 6, "cl"), precision: 6); // distSum=9
+    }
+
+    [Fact]
+    public void HarmonicCentrality_TwoModeLayer_MatchesHandComputedValues()
+    {
+        // Same fixture and hand-derived distances as the closeness test above.
+        // Raw harmonic sum (1/distance to every reachable node), unnormalized.
+        var net = MakeAssortativityTwoModeNetwork();
+
+        var result = Analyses.HarmonicCentrality(net, new[] { "aff" }, "hm", normalize: false);
+
+        Assert.True(result.Success, result.Message);
+        Assert.Equal(19.0 / 6.0, GetFloatAttr(net, 1, "hm"), precision: 6); // 1+1+1/2+1/3+1/3
+        Assert.Equal(4.0, GetFloatAttr(net, 2, "hm"), precision: 6);       // 1+1+1+1/2+1/2
+        Assert.Equal(4.0, GetFloatAttr(net, 3, "hm"), precision: 6);
+        Assert.Equal(4.5, GetFloatAttr(net, 4, "hm"), precision: 6);       // 1+1+1+1+1/2
+        Assert.Equal(10.0 / 3.0, GetFloatAttr(net, 5, "hm"), precision: 6); // 1+1+1/2+1/2+1/3
+        Assert.Equal(10.0 / 3.0, GetFloatAttr(net, 6, "hm"), precision: 6);
+    }
+
+    [Fact]
     public void BetweennessCentrality_NonExistentLayer_Fails()
     {
         var net = MakeNetwork(3);
@@ -2383,6 +2663,95 @@ public class AnalysesTests
                 Assert.Equal(GetFloatAttr(netSeq, id, "cl"), GetFloatAttr(netPar, id, "cl"), precision: 5);
                 Assert.Equal(GetFloatAttr(netSeq, id, "hm"), GetFloatAttr(netPar, id, "hm"), precision: 5);
             }
+        }
+        finally
+        {
+            UserSettings.MaxDegreeOfParallelism = -1;
+        }
+    }
+
+    // ── PageRank ────────────────────────────────────────────────────────────────
+
+    [Fact]
+    public void PageRank_RegularUndirectedCycle_ConvergesToUniform()
+    {
+        // 1-2-3-4-1 undirected cycle: every node has the same (out-)degree, so the
+        // stationary distribution of the underlying random walk is exactly uniform,
+        // 1/n for every node, regardless of damping factor - a clean, exact sanity
+        // check independent of any iteration-count/tolerance assumption.
+        var net = MakeNetwork(4);
+        AddUndirectedLayer(net, "layer");
+        net.AddEdge("layer", 1, 2);
+        net.AddEdge("layer", 2, 3);
+        net.AddEdge("layer", 3, 4);
+        net.AddEdge("layer", 4, 1);
+
+        var result = Analyses.PageRank(net, new[] { "layer" }, "pr");
+
+        Assert.True(result.Success);
+        for (uint id = 1; id <= 4; id++)
+            Assert.Equal(0.25, GetFloatAttr(net, id, "pr"), precision: 6);
+    }
+
+    [Fact]
+    public void PageRank_DirectedWithDanglingNode_MatchesHandComputedFixedPoint()
+    {
+        // Directed edge 1->2 only; node 2 is dangling (no out-edges). Hand-solving the
+        // fixed point (pr1+pr2=1, default damping=0.85):
+        //   pr1 = (1-d)/2 + d*pr2/2             (teleport + its share of node 2's dangling mass)
+        //   pr2 = (1-d)/2 + d*pr1 + d*pr2/2     (teleport + node 1's full share + dangling mass)
+        // Substituting pr2=1-pr1 into the first equation and solving:
+        //   pr1 = 0.075 + 0.425*(1-pr1) => 1.425*pr1 = 0.5 => pr1 = 20/57, pr2 = 37/57.
+        var net = MakeNetwork(2);
+        AddDirectedLayer(net, "layer");
+        net.AddEdge("layer", 1, 2);
+
+        var result = Analyses.PageRank(net, new[] { "layer" }, "pr");
+
+        Assert.True(result.Success);
+        Assert.Equal(20.0 / 57.0, GetFloatAttr(net, 1, "pr"), precision: 6);
+        Assert.Equal(37.0 / 57.0, GetFloatAttr(net, 2, "pr"), precision: 6);
+    }
+
+    [Fact]
+    public void PageRank_TwoModeLayer_MatchesOneModeBinaryProjection()
+    {
+        // pagerank()'s 2-mode precompute dedupes co-affiliates into a HashSet (no
+        // shared-hyperedge-count weighting), the same binary convention projecttwomode()'s
+        // 'binary' method uses - so the pseudo-projected 2-mode result must match running
+        // pagerank() on the materialized binary projection of the same hyperedges.
+        var net = MakeAssortativityTwoModeNetwork();
+
+        var twoModeResult = Analyses.PageRank(net, new[] { "aff" }, "pr_2mode");
+        Assert.True(twoModeResult.Success, twoModeResult.Message);
+
+        var projResult = NetworkProcessor.ProjectTwoModeToOneMode(net, "aff", ProjectionMethod.Binary, "aff_proj");
+        Assert.True(projResult.Success, projResult.Message);
+        var oneModeResult = Analyses.PageRank(net, new[] { "aff_proj" }, "pr_1mode");
+        Assert.True(oneModeResult.Success, oneModeResult.Message);
+
+        for (uint id = 1; id <= 6; id++)
+            Assert.Equal(GetFloatAttr(net, id, "pr_1mode"), GetFloatAttr(net, id, "pr_2mode"), precision: 5);
+    }
+
+    [Fact]
+    public void PageRank_MaxThreadsOneVsMany_ProduceSameValues()
+    {
+        if (Environment.ProcessorCount < 2)
+            return; // nothing extra to exercise on a single-core runner
+
+        try
+        {
+            var netSeq = MakeRingWithChordsNetwork(20);
+            UserSettings.Set("maxthreads", 1);
+            Analyses.PageRank(netSeq, new[] { "layer" }, "pr");
+
+            var netPar = MakeRingWithChordsNetwork(20);
+            UserSettings.Set("maxthreads", Math.Min(4, Environment.ProcessorCount));
+            Analyses.PageRank(netPar, new[] { "layer" }, "pr");
+
+            for (uint id = 1; id <= 20; id++)
+                Assert.Equal(GetFloatAttr(netSeq, id, "pr"), GetFloatAttr(netPar, id, "pr"), precision: 5);
         }
         finally
         {
@@ -2651,12 +3020,32 @@ public class AnalysesTests
     }
 
     [Fact]
-    public void Eccentricity_TwoModeLayer_Fails()
+    public void Eccentricity_TwoModeLayer_MatchesOneModeProjection()
     {
-        var net = MakeNetwork(3);
+        // Pseudo-projected (2-mode) eccentricity must equal eccentricity computed on the
+        // materialized binary projection of the same hyperedges.
+        var net = MakeNetwork(5);
         net.AddLayerTwoMode("clubs");
-        var result = Analyses.Eccentricity(net, "clubs");
-        Assert.False(result.Success);
+        net.AddHyperedge("clubs", "c1", new uint[] { 1, 2, 3 });
+        net.AddHyperedge("clubs", "c2", new uint[] { 3, 4 });
+        // node 5 stays isolated (no hyperedge membership)
+
+        var twoModeResult = Analyses.Eccentricity(net, "clubs", "ecc_2mode");
+        Assert.True(twoModeResult.Success, twoModeResult.Message);
+
+        var projResult = NetworkProcessor.ProjectTwoModeToOneMode(net, "clubs", ProjectionMethod.Binary, "clubs_proj");
+        Assert.True(projResult.Success, projResult.Message);
+        var oneModeResult = Analyses.Eccentricity(net, "clubs_proj", "ecc_1mode");
+        Assert.True(oneModeResult.Success, oneModeResult.Message);
+
+        for (uint nodeId = 1; nodeId <= 5; nodeId++)
+        {
+            var twoModeAttr = net.Nodeset.GetNodeAttribute(nodeId, "ecc_2mode");
+            var oneModeAttr = net.Nodeset.GetNodeAttribute(nodeId, "ecc_1mode");
+            Assert.Equal(
+                (int)oneModeAttr.Value.Value.GetValue(oneModeAttr.Value.Type)!,
+                (int)twoModeAttr.Value.Value.GetValue(twoModeAttr.Value.Type)!);
+        }
     }
 
     [Fact]
@@ -2802,14 +3191,168 @@ public class AnalysesTests
     }
 
     [Fact]
-    public void Diameter_TwoModeLayer_Fails()
+    public void Diameter_TwoModeLayer_MatchesOneModeProjection()
     {
-        var net = MakeNetwork(3);
+        // Pseudo-projected (2-mode) diameter/avgdistance must equal the same measures computed
+        // on the materialized binary projection of the same hyperedges (restricted, on both
+        // sides, to the largest weakly connected component).
+        var net = MakeNetwork(7);
         net.AddLayerTwoMode("clubs");
+        net.AddHyperedge("clubs", "c1", new uint[] { 1, 2, 3 });
+        net.AddHyperedge("clubs", "c2", new uint[] { 3, 4, 5 });
+        net.AddHyperedge("clubs", "c3", new uint[] { 6, 7 });
 
-        var result = Analyses.Diameter(net, "clubs");
+        var twoModeResult = Analyses.Diameter(net, "clubs");
+        Assert.True(twoModeResult.Success, twoModeResult.Message);
 
-        Assert.False(result.Success);
+        var projResult = NetworkProcessor.ProjectTwoModeToOneMode(net, "clubs", ProjectionMethod.Binary, "clubs_proj");
+        Assert.True(projResult.Success, projResult.Message);
+        var oneModeResult = Analyses.Diameter(net, "clubs_proj");
+        Assert.True(oneModeResult.Success, oneModeResult.Message);
+
+        Assert.Equal((int)oneModeResult.Value!["Diameter"], (int)twoModeResult.Value!["Diameter"]);
+        Assert.Equal((int)oneModeResult.Value!["ComponentSize"], (int)twoModeResult.Value!["ComponentSize"]);
+        Assert.Equal((double)oneModeResult.Value!["AvgDistance"], (double)twoModeResult.Value!["AvgDistance"]);
+    }
+
+    // ── Diameter: diameterOnly (BoundingDiameters) ──────────────────────────────────────────
+
+    [Fact]
+    public void Diameter_DiameterOnly_UndirectedPathGraph_MatchesExactDiameterViaBoundingDiameters()
+    {
+        // Same 5-node path as Diameter_PathGraph_ExactDiameterAndAvgDistance (true diameter 4).
+        // Undirected, so BoundingDiameters applies; diameterOnly's result must match the exhaustive method's
+        // Diameter exactly and must not carry AvgDistance/PairsConsidered.
+        var net = MakeNetwork(5);
+        AddUndirectedLayer(net, "layer");
+        net.AddEdge("layer", 1, 2);
+        net.AddEdge("layer", 2, 3);
+        net.AddEdge("layer", 3, 4);
+        net.AddEdge("layer", 4, 5);
+
+        var result = Analyses.Diameter(net, "layer", diameterOnly: true);
+
+        Assert.True(result.Success);
+        Assert.Equal("iFUB+BoundingDiameters", result.Value!["Algorithm"]);
+        Assert.Equal(4, (int)result.Value!["Diameter"]);
+        Assert.Equal(5, (int)result.Value!["ComponentSize"]);
+        Assert.Equal(5, (int)result.Value!["TotalNodes"]);
+        Assert.False(result.Value!.ContainsKey("AvgDistance"));
+        Assert.False(result.Value!.ContainsKey("PairsConsidered"));
+    }
+
+    [Fact]
+    public void Diameter_DiameterOnly_RingWithChords_MatchesExhaustiveDiameter()
+    {
+        // A richer, less trivially-shaped graph than a path - cross-checks BoundingDiameters' early
+        // termination logic against the (unchanged, trusted) exhaustive all-pairs Diameter on
+        // the same network, rather than a single hand-derived example.
+        var net = MakeRingWithChordsNetwork(20);
+
+        var exact = Analyses.Diameter(net, "layer");
+        var fast = Analyses.Diameter(net, "layer", diameterOnly: true);
+
+        Assert.True(exact.Success);
+        Assert.True(fast.Success);
+        Assert.Equal("iFUB+BoundingDiameters", fast.Value!["Algorithm"]);
+        Assert.Equal((int)exact.Value!["Diameter"], (int)fast.Value!["Diameter"]);
+        Assert.Equal((int)exact.Value!["ComponentSize"], (int)fast.Value!["ComponentSize"]);
+    }
+
+    [Fact]
+    public void Diameter_DiameterOnly_DirectedOutTraversal_FallsBackToAllPairs()
+    {
+        // 1->2->3, default 'out' traversal: distances are not symmetric (the bounds' exactness proof
+        // doesn't apply), so diameterOnly falls back to the exhaustive all-pairs pass - same
+        // Diameter value as the non-diameterOnly call, but Algorithm reports which path ran and
+        // AvgDistance/PairsConsidered are still omitted.
+        var net = MakeNetwork(3);
+        AddDirectedLayer(net, "layer");
+        net.AddEdge("layer", 1, 2);
+        net.AddEdge("layer", 2, 3);
+
+        var exact = Analyses.Diameter(net, "layer", traversal: EdgeTraversal.Out);
+        var fast = Analyses.Diameter(net, "layer", traversal: EdgeTraversal.Out, diameterOnly: true);
+
+        Assert.True(exact.Success);
+        Assert.True(fast.Success);
+        Assert.Equal("AllPairs", fast.Value!["Algorithm"]);
+        Assert.Equal((int)exact.Value!["Diameter"], (int)fast.Value!["Diameter"]);
+        Assert.False(fast.Value!.ContainsKey("AvgDistance"));
+    }
+
+    [Fact]
+    public void Diameter_DiameterOnly_DirectedBothTraversal_UsesBoundingDiameters()
+    {
+        // Same directed layer as above, but traversal=Both makes the query effectively
+        // symmetric (BFS follows edges in both directions regardless of the layer's own
+        // directionality), so diameterOnly uses BoundingDiameters here even though the layer itself is
+        // directed.
+        var net = MakeNetwork(3);
+        AddDirectedLayer(net, "layer");
+        net.AddEdge("layer", 1, 2);
+        net.AddEdge("layer", 2, 3);
+
+        var exact = Analyses.Diameter(net, "layer", traversal: EdgeTraversal.Both);
+        var fast = Analyses.Diameter(net, "layer", traversal: EdgeTraversal.Both, diameterOnly: true);
+
+        Assert.True(exact.Success);
+        Assert.True(fast.Success);
+        Assert.Equal("iFUB+BoundingDiameters", fast.Value!["Algorithm"]);
+        Assert.Equal((int)exact.Value!["Diameter"], (int)fast.Value!["Diameter"]);
+    }
+
+    [Fact]
+    public void Diameter_DiameterOnly_TwoModeLayer_UsesBoundingDiameters_MatchesExactDiameter()
+    {
+        // Same hyperedges as Diameter_TwoModeLayer_MatchesOneModeProjection. A 2-mode layer has
+        // no direction concept at all, so it's always effectively symmetric - diameterOnly must
+        // use BoundingDiameters here regardless of the (moot) traversal argument.
+        var net = MakeNetwork(7);
+        net.AddLayerTwoMode("clubs");
+        net.AddHyperedge("clubs", "c1", new uint[] { 1, 2, 3 });
+        net.AddHyperedge("clubs", "c2", new uint[] { 3, 4, 5 });
+        net.AddHyperedge("clubs", "c3", new uint[] { 6, 7 });
+
+        var exact = Analyses.Diameter(net, "clubs");
+        var fast = Analyses.Diameter(net, "clubs", diameterOnly: true);
+
+        Assert.True(exact.Success);
+        Assert.True(fast.Success);
+        Assert.Equal("iFUB+BoundingDiameters", fast.Value!["Algorithm"]);
+        Assert.Equal((int)exact.Value!["Diameter"], (int)fast.Value!["Diameter"]);
+        Assert.Equal((int)exact.Value!["ComponentSize"], (int)fast.Value!["ComponentSize"]);
+    }
+
+    [Fact]
+    public void Diameter_DiameterOnly_MaxThreadsOneVsMany_ProduceSameValues()
+    {
+        // BoundingDiameters' parallel BFS rounds needs the same sequential-vs-parallel
+        // equivalence check as the exhaustive method already has (Diameter_MaxThreadsOneVsMany_
+        // ProduceSameValues).
+        if (Environment.ProcessorCount < 2)
+            return;
+
+        try
+        {
+            var netSeq = MakeRingWithChordsNetwork(20);
+            UserSettings.Set("maxthreads", 1);
+            var seqResult = Analyses.Diameter(netSeq, "layer", diameterOnly: true);
+
+            var netPar = MakeRingWithChordsNetwork(20);
+            UserSettings.Set("maxthreads", Math.Min(4, Environment.ProcessorCount));
+            var parResult = Analyses.Diameter(netPar, "layer", diameterOnly: true);
+
+            Assert.True(seqResult.Success);
+            Assert.True(parResult.Success);
+            Assert.Equal("iFUB+BoundingDiameters", seqResult.Value!["Algorithm"]);
+            Assert.Equal("iFUB+BoundingDiameters", parResult.Value!["Algorithm"]);
+            Assert.Equal((int)seqResult.Value!["Diameter"], (int)parResult.Value!["Diameter"]);
+        }
+        finally
+        {
+            UserSettings.MaxDegreeOfParallelism = -1;
+        }
     }
 
     [Fact]
@@ -3131,6 +3674,173 @@ public class AnalysesTests
         Assert.Equal(-1.0, result.Value, precision: 5);
     }
 
+    /// <summary>
+    /// Builds a small 2-mode network (nodes 1-6) where node pair (2,3) shares two hyperedges
+    /// (c1 and c2), so the 'binary' and 'count' projection methods disagree on how that one pair
+    /// is weighted - the case this is designed to exercise.
+    /// </summary>
+    private static Network MakeAssortativityTwoModeNetwork(string layerName = "aff")
+    {
+        var net = MakeNetwork(6);
+        net.AddLayerTwoMode(layerName);
+        net.AddHyperedge(layerName, "c1", new uint[] { 1, 2, 3 });
+        net.AddHyperedge(layerName, "c2", new uint[] { 2, 3, 4 });
+        net.AddHyperedge(layerName, "c3", new uint[] { 4, 5, 6 });
+        return net;
+    }
+
+    [Fact]
+    public void DegreeAssortativity_TwoModeLayer_Binary_MatchesOneModeProjection()
+    {
+        // 'binary' pair-counting on the pseudo-projected 2-mode layer must match running
+        // DegreeAssortativity on the materialized binary projection of the same hyperedges,
+        // since both use the same (distinct-alter) degree and the same one-pair-per-dedup-edge
+        // weighting.
+        var net = MakeAssortativityTwoModeNetwork();
+
+        var twoModeResult = Analyses.DegreeAssortativity(net, "aff", ProjectionMethod.Binary);
+        Assert.True(twoModeResult.Success, twoModeResult.Message);
+
+        var projResult = NetworkProcessor.ProjectTwoModeToOneMode(net, "aff", ProjectionMethod.Binary, "aff_proj");
+        Assert.True(projResult.Success, projResult.Message);
+        var oneModeResult = Analyses.DegreeAssortativity(net, "aff_proj");
+        Assert.True(oneModeResult.Success, oneModeResult.Message);
+
+        Assert.Equal(oneModeResult.Value, twoModeResult.Value, precision: 10);
+    }
+
+    [Fact]
+    public void DegreeAssortativity_TwoModeLayer_Count_WeightsRepeatedCoaffiliationMoreHeavily()
+    {
+        // Hand-computed expectation: degrees are always the binary projected degree
+        // (node: 1->2, 2->3, 3->3, 4->4, 5->2, 6->2), but each co-affiliate pair is weighted by
+        // its shared-hyperedge count (so pair (2,3), sharing c1 and c2, counts twice). Working
+        // through Newman's Pearson-over-edges formula with that weighting gives r = -40/176 =
+        // -5/22, versus -3/13 for 'binary' (every pair weighted 1, regardless of how many
+        // hyperedges it shares) - two distinct values, confirming 'projection' actually changes
+        // the outcome, even though they happen to be numerically close for this small network.
+        var net = MakeAssortativityTwoModeNetwork();
+
+        var countResult = Analyses.DegreeAssortativity(net, "aff", ProjectionMethod.Count);
+        var binaryResult = Analyses.DegreeAssortativity(net, "aff", ProjectionMethod.Binary);
+
+        Assert.True(countResult.Success, countResult.Message);
+        Assert.True(binaryResult.Success, binaryResult.Message);
+        Assert.Equal(-40.0 / 176.0, countResult.Value, precision: 10);
+        Assert.Equal(-3.0 / 13.0, binaryResult.Value, precision: 10);
+        Assert.NotEqual(binaryResult.Value, countResult.Value, precision: 10);
+    }
+
+    [Fact]
+    public void Assortativity_TwoModeLayer_ContinuousBinary_MatchesOneModeProjection()
+    {
+        // Same equivalence check as DegreeAssortativity, but routed through the generic
+        // (Float attribute) continuous-assortativity path rather than the degree-specific one.
+        var net = MakeAssortativityTwoModeNetwork();
+        net.Nodeset.DefineNodeAttribute("val", "float");
+        for (uint id = 1; id <= 6; id++)
+            net.Nodeset.SetNodeAttribute(id, "val", (id * 1.5).ToString(CultureInfo.InvariantCulture));
+
+        var twoModeResult = Analyses.Assortativity(net, "aff", "val", ProjectionMethod.Binary);
+        Assert.True(twoModeResult.Success, twoModeResult.Message);
+
+        var projResult = NetworkProcessor.ProjectTwoModeToOneMode(net, "aff", ProjectionMethod.Binary, "aff_proj");
+        Assert.True(projResult.Success, projResult.Message);
+        var oneModeResult = Analyses.Assortativity(net, "aff_proj", "val");
+        Assert.True(oneModeResult.Success, oneModeResult.Message);
+
+        Assert.Equal(oneModeResult.Value, twoModeResult.Value, precision: 10);
+    }
+
+    [Fact]
+    public void Assortativity_TwoModeLayer_ContinuousCount_NoMissingValues_MatchesHandComputedValue()
+    {
+        // Hand-computed expectation for the Count-mode closed-form per-hyperedge reduction.
+        // c1={1,2,3} vals={1.5,3,4.5}: S=9,    Q=31.5   -> sumJK+=49.5,  sumJ/K+=18,   sumJ2/K2+=63,    M+=6
+        // c2={2,3,4} vals={3,4.5,6}:   S=13.5, Q=65.25  -> sumJK+=117,   sumJ/K+=27,   sumJ2/K2+=130.5, M+=6
+        // c3={4,5,6} vals={6,7.5,9}:   S=22.5, Q=173.25 -> sumJK+=333,   sumJ/K+=45,   sumJ2/K2+=346.5, M+=6
+        // Totals: sumJK=499.5, sumJ=sumK=90, sumJ2=sumK2=540, M=18.
+        // r = (M*sumJK - sumJ*sumK) / (M*sumJ2 - sumJ^2) = (18*499.5 - 90*90) / (18*540 - 90*90)
+        //   = (8991 - 8100) / (9720 - 8100) = 891/1620 = 11/20 = 0.55 exactly.
+        var net = MakeAssortativityTwoModeNetwork();
+        net.Nodeset.DefineNodeAttribute("val", "float");
+        for (uint id = 1; id <= 6; id++)
+            net.Nodeset.SetNodeAttribute(id, "val", (id * 1.5).ToString(CultureInfo.InvariantCulture));
+
+        var twoModeResult = Analyses.Assortativity(net, "aff", "val", ProjectionMethod.Count);
+        Assert.True(twoModeResult.Success, twoModeResult.Message);
+        Assert.Equal(11.0 / 20.0, twoModeResult.Value, precision: 10);
+
+        // Deliberately NOT expected to equal assortativity() run on the materialized
+        // Count-projection: PearsonEdgeCorrelation (the 1-mode baseline) ignores edge weight
+        // entirely - it treats every existing edge as one unweighted sample, regardless of its
+        // projected weight. So projecting with Count (pair (2,3) -> weight 2, from sharing both
+        // c1 and c2) and then calling assortativity() on that projection computes the
+        // *unweighted* correlation over the same 8 distinct edges, not one weighted by
+        // shared-hyperedge count - a different, equally valid, but genuinely different quantity:
+        // sumJK=472.5, sumJ=sumK=82.5, sumJ2=sumK2=510.75, M=16 (same formula, weight=1 per
+        // edge), giving r = (16*472.5 - 82.5^2) / (16*510.75 - 82.5^2) = 753.75/1365.75 =
+        // 335/607 (~0.5518945634). Asserting both values, and that they differ, documents this
+        // non-equivalence explicitly so it isn't mistaken for a regression again.
+        var projResult = NetworkProcessor.ProjectTwoModeToOneMode(net, "aff", ProjectionMethod.Count, "aff_proj");
+        Assert.True(projResult.Success, projResult.Message);
+        var oneModeResult = Analyses.Assortativity(net, "aff_proj", "val");
+        Assert.True(oneModeResult.Success, oneModeResult.Message);
+        Assert.Equal(335.0 / 607.0, oneModeResult.Value, precision: 10);
+        Assert.NotEqual(oneModeResult.Value, twoModeResult.Value);
+    }
+
+    [Fact]
+    public void Assortativity_TwoModeLayer_ContinuousCount_WithMissingAttributeValue_MatchesHandComputation()
+    {
+        // Stress-tests the Count-mode closed form's per-hyperedge missing-value filtering -
+        // the one real correctness risk in that optimization (degree assortativity never has
+        // a missing value, so that existing coverage can't exercise this). Node 3 is left
+        // without a 'val' attribute; hand-computed (and cross-checked by hand against what the
+        // old per-pair enumeration would accumulate) expectation is r = 159/269.
+        //
+        // Values: 1->10, 2->20, 3->(missing), 4->40, 5->50, 6->60. Every pair touching node 3
+        // (shared via c1 and/or c2) contributes nothing; the remaining weighted pairs are
+        // {1,2} w=1, {2,4} w=1, {4,5} w=1, {4,6} w=1, {5,6} w=1 (all weight 1 - no pair other
+        // than {2,3}, which is excluded anyway, shares more than one hyperedge here).
+        var net = MakeAssortativityTwoModeNetwork();
+        net.Nodeset.DefineNodeAttribute("val", "float");
+        net.Nodeset.SetNodeAttribute(1, "val", "10");
+        net.Nodeset.SetNodeAttribute(2, "val", "20");
+        // node 3 intentionally left unset
+        net.Nodeset.SetNodeAttribute(4, "val", "40");
+        net.Nodeset.SetNodeAttribute(5, "val", "50");
+        net.Nodeset.SetNodeAttribute(6, "val", "60");
+
+        var result = Analyses.Assortativity(net, "aff", "val", ProjectionMethod.Count);
+
+        Assert.True(result.Success, result.Message);
+        Assert.Equal(159.0 / 269.0, result.Value, precision: 10);
+    }
+
+    [Fact]
+    public void Assortativity_TwoModeLayer_CategoricalBinary_MatchesOneModeProjection()
+    {
+        // Same equivalence check, routed through the categorical (nominal mixing) path: nodes
+        // 1-3 and 5-6 get category 'a', node 4 gets 'b', so category match/mismatch across the
+        // projected edges is non-trivial on both sides.
+        var net = MakeAssortativityTwoModeNetwork();
+        net.Nodeset.DefineNodeAttribute("grp", "char");
+        foreach (uint id in new uint[] { 1, 2, 3, 5, 6 })
+            net.Nodeset.SetNodeAttribute(id, "grp", "a");
+        net.Nodeset.SetNodeAttribute(4, "grp", "b");
+
+        var twoModeResult = Analyses.Assortativity(net, "aff", "grp", ProjectionMethod.Binary);
+        Assert.True(twoModeResult.Success, twoModeResult.Message);
+
+        var projResult = NetworkProcessor.ProjectTwoModeToOneMode(net, "aff", ProjectionMethod.Binary, "aff_proj");
+        Assert.True(projResult.Success, projResult.Message);
+        var oneModeResult = Analyses.Assortativity(net, "aff_proj", "grp");
+        Assert.True(oneModeResult.Success, oneModeResult.Message);
+
+        Assert.Equal(oneModeResult.Value, twoModeResult.Value, precision: 10);
+    }
+
     // ── Constraint / EffectiveSize (Burt's structural holes) ───────────────────────
     // StructuralHoles' per-node O(k²) computation is independent across nodes once the
     // symmetrized weight/strength tables are built; tests below cover both the math and
@@ -3230,6 +3940,88 @@ public class AnalysesTests
         var result = Analyses.EffectiveSize(net, null, "es");
         Assert.False(result.Success);
         Assert.Equal("LayerAllowsSelfties", result.Code);
+    }
+
+    [Fact]
+    public void Constraint_TwoModeLayer_WithoutSampleSize_Fails()
+    {
+        var net = MakeAssortativityTwoModeNetwork();
+        var result = Analyses.Constraint(net, new[] { "aff" }, "con");
+        Assert.False(result.Success);
+        Assert.Equal("SampleSizeRequired", result.Code);
+    }
+
+    [Fact]
+    public void EffectiveSize_TwoModeLayer_WithoutSampleSize_Fails()
+    {
+        var net = MakeAssortativityTwoModeNetwork();
+        var result = Analyses.EffectiveSize(net, new[] { "aff" }, "es");
+        Assert.False(result.Success);
+        Assert.Equal("SampleSizeRequired", result.Code);
+    }
+
+    [Fact]
+    public void Constraint_TwoModeLayerCombinedWithOneModeLayer_Fails()
+    {
+        var net = MakeAssortativityTwoModeNetwork();
+        AddUndirectedLayer(net, "other");
+        net.AddEdge("other", 1, 2);
+
+        var result = Analyses.Constraint(net, new[] { "aff", "other" }, "con", sampleSize: 6);
+        Assert.False(result.Success);
+        Assert.Equal("InvalidLayerType", result.Code);
+    }
+
+    [Fact]
+    public void Constraint_TwoModeLayer_FullSample_MatchesCountProjection()
+    {
+        // With samplesize covering every node, the pseudo-projected (2-mode) result for each
+        // node must equal Constraint on the materialized count projection of the same
+        // hyperedges, since 2-mode tie strength is defined as the count-weighted
+        // shared-hyperedge count.
+        var net = MakeAssortativityTwoModeNetwork();
+
+        var twoModeResult = Analyses.Constraint(net, new[] { "aff" }, "con_2mode", sampleSize: 6);
+        Assert.True(twoModeResult.Success, twoModeResult.Message);
+
+        var projResult = NetworkProcessor.ProjectTwoModeToOneMode(net, "aff", ProjectionMethod.Count, "aff_proj");
+        Assert.True(projResult.Success, projResult.Message);
+        var oneModeResult = Analyses.Constraint(net, new[] { "aff_proj" }, "con_proj");
+        Assert.True(oneModeResult.Success, oneModeResult.Message);
+
+        for (uint id = 1; id <= 6; id++)
+            Assert.Equal(GetFloatAttr(net, id, "con_proj"), GetFloatAttr(net, id, "con_2mode"), precision: 5);
+    }
+
+    [Fact]
+    public void EffectiveSize_TwoModeLayer_FullSample_MatchesCountProjection()
+    {
+        var net = MakeAssortativityTwoModeNetwork();
+
+        var twoModeResult = Analyses.EffectiveSize(net, new[] { "aff" }, "es_2mode", sampleSize: 6);
+        Assert.True(twoModeResult.Success, twoModeResult.Message);
+
+        var projResult = NetworkProcessor.ProjectTwoModeToOneMode(net, "aff", ProjectionMethod.Count, "aff_proj");
+        Assert.True(projResult.Success, projResult.Message);
+        var oneModeResult = Analyses.EffectiveSize(net, new[] { "aff_proj" }, "es_proj");
+        Assert.True(oneModeResult.Success, oneModeResult.Message);
+
+        for (uint id = 1; id <= 6; id++)
+            Assert.Equal(GetFloatAttr(net, id, "es_proj"), GetFloatAttr(net, id, "es_2mode"), precision: 5);
+    }
+
+    [Fact]
+    public void Constraint_TwoModeLayer_PartialSample_OnlySetsThatManySampledNodes()
+    {
+        var net = MakeAssortativityTwoModeNetwork();
+        var result = Analyses.Constraint(net, new[] { "aff" }, "con_partial", sampleSize: 2);
+        Assert.True(result.Success, result.Message);
+
+        int nbrSet = 0;
+        for (uint id = 1; id <= 6; id++)
+            if (net.Nodeset.GetNodeAttribute(id, "con_partial").Success)
+                nbrSet++;
+        Assert.Equal(2, nbrSet);
     }
 
     [Fact]

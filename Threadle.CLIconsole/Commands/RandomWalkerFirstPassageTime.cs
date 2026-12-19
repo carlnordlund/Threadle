@@ -14,7 +14,7 @@ namespace Threadle.CLIconsole.Commands
         /// <summary>
         /// Gets the command syntax definition as shown in help and usage output.
         /// </summary>
-        public string Syntax => "[var:network] = rwfpt(network = [var:network], attrname = [str], maxsteps = [int], *layernames = [semicolon-separated], *walkfactor = [float(default=1.0)], *minpairobs = [int(default=10)], *balanced = ['false'(default),'true'], *weighted = ['false'(default),'true']c, *returnhistograms = ['false'(default),'true'], *layerweights = [semicolon-separated floats])";
+        public string Syntax => "[var:network] = rwfpt(network = [var:network], attrname = [str], maxsteps = [int], *layernames = [semicolon-separated], *walkfactor = [float(default:1.0)], *minpairobs = [int(default:10)], *balanced = ['false'(default),'true'], *weighted = ['false'(default),'true'], *returnhistograms = ['false'(default),'true'], *layerweights = [semicolon-separated floats])";
 
         /// <summary>
         /// Gets a human-readable description of what the command does.
@@ -51,7 +51,7 @@ namespace Threadle.CLIconsole.Commands
             if (layerWeightsRaw.Length > 0 && (layerWeights = Misc.SplitStringToFloatArray(layerWeightsRaw)) == null)
                 return CommandResult.Fail("ParseError", "Could not parse semicolon-separated list with layerweights.");
 
-            var (result, histograms) = Core.Analysis.Distance.RandomWalkNodeAttributeFirstPassageTimeDistances(network, attrName, maxSteps, layers, walkfactor, minPairObs, balanced, weighted, returnHistograms, layerWeights);
+            var (result, histograms) = Core.Analysis.Analyses.RandomWalkerFirstPassageTime(network, attrName, maxSteps, layers, walkfactor, minPairObs, balanced, weighted, returnHistograms, layerWeights);
             if (!result.Success)
                 return CommandResult.Fail(result.Code, result.Message);
             StructureResult structures = result.Value!;

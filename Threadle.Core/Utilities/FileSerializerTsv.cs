@@ -109,7 +109,7 @@ namespace Threadle.Core.Utilities
         /// <returns>The original stream or the GZip stream.</returns>
         private static Stream WrapIfCompressed(Stream stream, string filepath, FileFormat format, CompressionMode mode)
             => format == FileFormat.TsvGzip ? new GZipStream(stream, mode) : stream;
-        
+
 
         /// <summary>
         /// Support method to write a Network object to file, and possibly also its Nodeset object.
@@ -193,6 +193,17 @@ namespace Threadle.Core.Utilities
         /// <summary>
         /// Internal method to read a Network (and its Nodeset) from a tsv file. Note that the Nodeset is alays loaded.
         /// </summary>
+        /// <remarks>
+        /// Each layer is described by a header block: 'LayerName:' plus the optional 'LayerMode:' (1 or 2),
+        /// 'Directionality:' (directed/undirected), 'ValueType:' (binary/valued) and 'Selfties:' (true/false)
+        /// lines, before the layer's data lines. Threadle writes 'LayerMode:' just before 'LayerName:'. Values
+        /// are case-insensitive; any other value is an error (with its line number) rather than a silent
+        /// default. A header line that is missing gives the default (1-mode, undirected, binary, no selfties)
+        /// for that layer: settings are not carried over from the previous layer. A header line that repeats a
+        /// key already given for a layer that has no data lines (an empty layer), or that follows a layer's
+        /// data lines, starts the next layer's header block. Only these keys are header lines, so a hyperedge
+        /// whose name contains ':' is read as a hyperedge.
+        /// </remarks>
         /// <param name="filepath">Filepath to the file.</param>
         /// <param name="reader">The StreamReader object</param>
         /// <returns>A StructureResult object containing the Network object, and possibly also a Nodeset object.</returns>
@@ -209,28 +220,46 @@ namespace Threadle.Core.Utilities
             EdgeDirectionality pendingDir = EdgeDirectionality.Undirected;
             EdgeType pendingValueType = EdgeType.Binary;
             bool pendingSelfties = false;
+            // Layer header keys already given for the layer being described (see the remarks above).
+            var pendingKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int lineNumber = 0;
 
             void FlushIfNeeded()
             {
-                if (currentLayer == null && pendingName!=null)
+                if (currentLayer == null && pendingName == null)
+                    return;
+
+                if (currentLayer == null && pendingName != null)
                     currentLayer = pendingMode == 1 ?
                         new LayerOneMode(pendingName, pendingDir, pendingValueType, pendingSelfties) :
                         new LayerTwoMode { Name = pendingName };
-                if (currentLayer!=null)
+                if (currentLayer != null)
                 {
                     // _addHyperedge() (used below while parsing) trusts the file's node list as
                     // given, so a duplicate node id on one row needs cleaning up before the layer
                     // is packed/stored.
                     if (currentLayer is LayerTwoMode layerTwoModeToFlush)
                         layerTwoModeToFlush._deduplicateHyperedges();
+                    // Same for 1-mode ties: they are added without a per-edge check (a file written by
+                    // Threadle lists each tie once), so a hand-edited duplicate is removed here, keeping
+                    // the first occurrence.
+                    else if (currentLayer is LayerOneMode layerOneModeToFlush)
+                        layerOneModeToFlush._deduplicateEdgesets();
                     collectedLayers.Add(currentLayer.Name, compactLayers ? Misc.PackLayer(currentLayer) : currentLayer);
                     currentLayer = null;
                 }
                 pendingName = null;
+                // The next layer starts from the defaults, not from this layer's settings.
+                pendingMode = 1;
+                pendingDir = EdgeDirectionality.Undirected;
+                pendingValueType = EdgeType.Binary;
+                pendingSelfties = false;
+                pendingKeys.Clear();
             }
 
             while ((line = reader.ReadLine()) != null)
             {
+                lineNumber++;
                 line = line.Trim();
                 if (string.IsNullOrWhiteSpace(line) || line.StartsWith("#"))
                     continue;
@@ -272,16 +301,28 @@ namespace Threadle.Core.Utilities
                     pendingName = line.Substring("LayerName:".Length).Trim();
                     continue;
                 }
-                if (line.Contains(':'))
+                if (TryGetLayerHeader(line, out string key, out string value))
                 {
-                    if (line.StartsWith("LayerMode:", StringComparison.OrdinalIgnoreCase))
-                        pendingMode = line.Substring("LayerMode:".Length).Trim().Equals("2") ? 2 : 1;
-                    else if (line.StartsWith("Directionality:", StringComparison.OrdinalIgnoreCase))
-                        pendingDir = line.Substring("Directionality:".Length).Trim().ToLower().Equals("directed") ? EdgeDirectionality.Directed : EdgeDirectionality.Undirected;
-                    else if (line.StartsWith("ValueType:", StringComparison.OrdinalIgnoreCase))
-                        pendingValueType = line.Substring("ValueType:".Length).Trim().ToLower().Equals("valued") ? EdgeType.Valued : EdgeType.Binary;
-                    else if (line.StartsWith("Selfties:", StringComparison.OrdinalIgnoreCase))
-                        pendingSelfties = line.Substring("Selfties:".Length).Trim().ToLower().Equals("true");
+                    // After a layer's data lines, or repeating a key of a layer without data lines,
+                    // a header line belongs to the next layer.
+                    if (currentLayer != null || (pendingName != null && pendingKeys.Contains(key)))
+                        FlushIfNeeded();
+                    pendingKeys.Add(key);
+                    switch (key)
+                    {
+                        case "LayerMode":
+                            pendingMode = ParseLayerHeaderValue(key, value, lineNumber, ("1", 1), ("2", 2));
+                            break;
+                        case "Directionality":
+                            pendingDir = ParseLayerHeaderValue(key, value, lineNumber, ("directed", EdgeDirectionality.Directed), ("undirected", EdgeDirectionality.Undirected));
+                            break;
+                        case "ValueType":
+                            pendingValueType = ParseLayerHeaderValue(key, value, lineNumber, ("binary", EdgeType.Binary), ("valued", EdgeType.Valued));
+                            break;
+                        case "Selfties":
+                            pendingSelfties = ParseLayerHeaderValue(key, value, lineNumber, ("true", true), ("false", false));
+                            break;
+                    }
                     continue;
                 }
 
@@ -307,7 +348,7 @@ namespace Threadle.Core.Utilities
                             if (string.IsNullOrWhiteSpace(parts[i]))
                                 continue;
                             if (uint.TryParse(parts[i], out uint partnerNodeId))
-                                layerOneMode.AddEdge(ego, partnerNodeId);
+                                layerOneMode._addImportedEdge(ego, partnerNodeId);
                         }
                     }
                     else
@@ -326,7 +367,7 @@ namespace Threadle.Core.Utilities
                             if (!float.TryParse(subparts[1], CultureInfo.InvariantCulture, out float val))
                                 continue;
 
-                            layerOneMode.AddEdge(ego, alter, val);
+                            layerOneMode._addImportedEdge(ego, alter, val);
                         }
                     }
                 }
@@ -369,6 +410,52 @@ namespace Threadle.Core.Utilities
         }
 
         /// <summary>
+        /// The layer header keys of a network tsv file, other than 'LayerName:'.
+        /// </summary>
+        private static readonly string[] LayerHeaderKeys = { "LayerMode", "Directionality", "ValueType", "Selfties" };
+
+        /// <summary>
+        /// Checks whether a line of a network tsv file is a layer header line ('LayerMode:', 'Directionality:',
+        /// 'ValueType:' or 'Selfties:', case-insensitive). Any other line, such as a hyperedge whose name
+        /// contains ':', is not.
+        /// </summary>
+        /// <param name="line">The trimmed line.</param>
+        /// <param name="key">The key, in its canonical spelling.</param>
+        /// <param name="value">The trimmed text after the colon.</param>
+        /// <returns>True if the line is a layer header line.</returns>
+        private static bool TryGetLayerHeader(string line, out string key, out string value)
+        {
+            foreach (string k in LayerHeaderKeys)
+                if (line.Length > k.Length && line[k.Length] == ':' && line.StartsWith(k, StringComparison.OrdinalIgnoreCase))
+                {
+                    key = k;
+                    value = line.Substring(k.Length + 1).Trim();
+                    return true;
+                }
+            key = value = "";
+            return false;
+        }
+
+        /// <summary>
+        /// Maps the value of a layer header line to its setting (case-insensitive), or throws if the
+        /// value is not one of the allowed ones.
+        /// </summary>
+        /// <param name="key">The header key (for the error message).</param>
+        /// <param name="value">The value given in the file.</param>
+        /// <param name="lineNumber">The line number (for the error message).</param>
+        /// <param name="allowed">The allowed values and the setting each gives.</param>
+        /// <returns>The setting.</returns>
+        /// <exception cref="InvalidDataException">If the value is not an allowed one.</exception>
+        private static T ParseLayerHeaderValue<T>(string key, string value, int lineNumber, params (string Text, T Setting)[] allowed)
+        {
+            foreach (var (text, setting) in allowed)
+                if (value.Equals(text, StringComparison.OrdinalIgnoreCase))
+                    return setting;
+            throw new InvalidDataException(
+                $"Unknown {key} value '{value}' on line {lineNumber} of the network file; expected {string.Join(" or ", allowed.Select(a => a.Text))}.");
+        }
+
+        /// <summary>
         /// Support method to write a Nodeset object to file.
         /// </summary>
         /// <param name="nodeset">The Nodeset object to save to file.</param>
@@ -379,7 +466,8 @@ namespace Threadle.Core.Utilities
             int nbrAttributes = attributeDefs.Count;
             var header = nodeset.Name;
             if (attributeDefs.Count > 0)
-                header += "\t" + string.Join("\t", attributeDefs.Select(a => $"{a.AttrName}:{a.AttrType}"));
+                // Column header: 'name:Type' for sparse attributes, 'name:Type:dense' for dense attributes
+                header += "\t" + string.Join("\t", attributeDefs.Select(a => a.Storage == NodeAttributeStorage.Dense ? $"{a.AttrName}:{a.AttrType}:dense" : $"{a.AttrName}:{a.AttrType}"));
             writer.WriteLine(header);
             foreach (uint node in nodeset.NodeIdArray)
             {
@@ -420,15 +508,20 @@ namespace Threadle.Core.Utilities
             string[] attributeNames = new string[nbrCols - 1];
             for (int i = 1; i < nbrCols; i++)
             {
-                var parts = columns[i].Split(':', 2);
-                if (parts.Length != 2) throw new InvalidDataException($"Invalid column header: {columns[i]}");
+                // 'name:Type' (sparse) or 'name:Type:storage'
+                var parts = columns[i].Split(':', 3);
+                if (parts.Length < 2) throw new InvalidDataException($"Invalid column header: {columns[i]}");
                 attributeNames[i - 1] = parts[0];
-                nodeset.DefineNodeAttribute(parts[0], parts[1]);
+                OperationResult defineResult = nodeset.DefineNodeAttribute(parts[0], parts[1], parts.Length == 3 ? parts[2] : "sparse");
+                if (!defineResult.Success)
+                    throw new InvalidDataException($"Invalid column header '{columns[i]}': {defineResult.Message}");
             }
             string? line;
+            int lineNumber = 1;
 
             while ((line = reader.ReadLine()) != null)
             {
+                lineNumber++;
                 if (string.IsNullOrWhiteSpace(line))
                     continue;
                 var parts = line.Split('\t');
@@ -443,7 +536,11 @@ namespace Threadle.Core.Utilities
                 {
                     var val = parts[i];
                     if (string.IsNullOrEmpty(val)) continue;
-                    nodeset.SetNodeAttribute(nodeId, attributeNames[i - 1], val);
+                    // A value that does not fit its attribute's type (only possible in an edited file) is an
+                    // error, rather than silently leaving the node without a value
+                    var setResult = nodeset.SetNodeAttribute(nodeId, attributeNames[i - 1], val);
+                    if (!setResult.Success)
+                        throw new InvalidDataException($"Line {lineNumber}, node {nodeId}: {setResult.Message}");
                 }
             }
             nodeset.IsModified = false;

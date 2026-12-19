@@ -74,8 +74,7 @@ namespace Threadle.Core.Model
             ["Mode"] = 2,
             ["Static"] = false,
             ["NbrHyperedges"] = NbrHyperedges,
-            ["NbrAffiliations"] = NbrAffiliations,
-            ["EstimatedMemory"] = Misc.FormatBytes(GetEstimatedBytes())
+            ["NbrAffiliations"] = NbrAffiliations
         };
 
         /// <summary>
@@ -229,20 +228,43 @@ namespace Threadle.Core.Model
                 int total = 0;
                 foreach (var he in hec.HyperEdges) total += he.NbrNodes - 1;
                 if (total == 0) return null;
-                int k = Misc.Random.Next(total);
-                int offset = 0;
-                foreach (var he in hec.HyperEdges)
+                // Each attempt costs about one pass over nodeId's hyperedges; once the attempts together have cost
+                // as much as listing all co-members (total), pick from the de-duplicated list instead. Still exactly
+                // uniform: whether that happens depends only on the number of rejections, not on what was drawn.
+                long budget = total;
+                int attemptCost = hec.HyperEdges.Count + 1;
+                while (true)
                 {
-                    int heCount = he.NbrNodes - 1;
-                    if (k < offset + heCount)
+                    if ((budget -= attemptCost) < 0)
                     {
-                        uint pick;
-                        do { pick = he.NodeIds[Misc.Random.Next(he.NbrNodes)]; } while (pick == nodeId);
-                        return pick;
+                        uint[] alters = GetNodeAlters(nodeId, EdgeTraversal.Both);
+                        return alters.Length == 0 ? null : alters[Misc.Random.Next(alters.Length)];
                     }
-                    offset += heCount;
+                    // Draw a co-member in proportion to shared hyperedges...
+                    int k = Misc.Random.Next(total);
+                    int offset = 0;
+                    uint pick = nodeId;
+                    foreach (var he in hec.HyperEdges)
+                    {
+                        int heCount = he.NbrNodes - 1;
+                        if (k < offset + heCount)
+                        {
+                            do { pick = he.NodeIds[Misc.Random.Next(he.NbrNodes)]; } while (pick == nodeId);
+                            break;
+                        }
+                        offset += heCount;
+                    }
+                    // ...and accept it with probability 1 / (shared hyperedges): uniform over distinct co-members
+                    int shared = 0;
+                    if (GetNonEmptyHyperedgeCollection(pick) is HyperedgeCollection other)
+                    {
+                        var (small, large) = hec.HyperEdges.Count <= other.HyperEdges.Count ? (hec.HyperEdges, other.HyperEdges) : (other.HyperEdges, hec.HyperEdges);
+                        foreach (var he in small)
+                            if (large.Contains(he)) shared++;
+                    }
+                    if (shared <= 1 || Misc.Random.Next(shared) == 0)
+                        return pick;
                 }
-                return null;
             }
         }
 
@@ -311,17 +333,18 @@ namespace Threadle.Core.Model
         }
 
         /// <summary>
-        /// Create a new empty copy of this ILayer
+        /// Create a copy of this layer with only the affiliations of the nodes in the provided Nodeset.
+        /// Hyperedges left with no members are dropped unless <paramref name="keepEmptyHyperedges"/> is true.
         /// </summary>
         /// <returns>A copy of the current <see cref="ILayer"/> object.</returns>
-        public ILayer CreateFilteredCopy(Nodeset nodeset)
+        public ILayer CreateFilteredCopy(Nodeset nodeset, bool keepEmptyHyperedges = false)
         {
             HashSet<uint> allowedNodeIds = [.. nodeset.NodeIdArray];
             LayerTwoMode layerCopy = new LayerTwoMode(this.Name + "_filtered");
             foreach (var (name, hyperedge) in AllHyperEdges)
             {
                 Hyperedge hyperedge_filtered = new(name, hyperedge.NodeIds.Intersect(allowedNodeIds).ToArray());
-                if (hyperedge_filtered.NbrNodes == 0)
+                if (hyperedge_filtered.NbrNodes == 0 && !keepEmptyHyperedges)
                     continue;
                 layerCopy.AllHyperEdges.Add(name, hyperedge_filtered);
                 foreach (uint nodeId in hyperedge_filtered.NodeIds)

@@ -115,7 +115,7 @@ namespace Threadle.Core.Utilities
                         return false;
                     return CompareValues(Convert.ToInt32(AttrValue.GetValue(AttrType)), intVal, condition);
                 case NodeAttributeType.Float:
-                    if (!float.TryParse(comparisonValue, out float floatVal))
+                    if (!float.TryParse(comparisonValue, NumberStyles.Float, CultureInfo.InvariantCulture, out float floatVal))
                         return false;
                     return CompareValues(Convert.ToSingle(AttrValue.GetValue(AttrType)), floatVal, condition);
                 case NodeAttributeType.Bool:
@@ -165,12 +165,44 @@ namespace Threadle.Core.Utilities
             };
         }
 
+        /// <summary>
+        /// Explains why <paramref name="valueStr"/> cannot be stored as <paramref name="type"/> (for error
+        /// messages): e.g. an integer outside the 32-bit Int range, or text that is not a number.
+        /// </summary>
+        internal static string DescribeAttributeParseFailure(NodeAttributeType type, string valueStr)
+        {
+            return type switch
+            {
+                NodeAttributeType.Int => long.TryParse(valueStr, out _) || System.Numerics.BigInteger.TryParse(valueStr, out _)
+                    ? $"'{valueStr}' is outside the range of Int (32-bit, {int.MinValue} to {int.MaxValue}); use String for codes and identifiers, or Float for large quantities"
+                    : $"'{valueStr}' is not an integer",
+                NodeAttributeType.Float => $"'{valueStr}' is not a number (use '.' as decimal separator)",
+                NodeAttributeType.Bool => $"'{valueStr}' is not 'true' or 'false'",
+                NodeAttributeType.Char => $"'{valueStr}' is not a single character",
+                _ => $"'{valueStr}' cannot be stored as {type}"
+            };
+        }
+
+        /// <summary>
+        /// True if <paramref name="valueStr"/> is a whole number that a 32-bit Float cannot hold exactly
+        /// (more than about 7 significant digits), e.g. an 11-digit code: it would be stored rounded.
+        /// Fractional values are not flagged (decimal fractions are generally inexact in binary anyway).
+        /// </summary>
+        internal static bool LosesPrecisionAsFloat(string valueStr, out float stored)
+        {
+            stored = 0;
+            if (!long.TryParse(valueStr, out long exact))
+                return false;
+            stored = (float)exact;
+            return Math.Abs((double)stored - exact) > 0.5;
+        }
+
         internal static NodeAttributeValue? CreateNodeAttributeValueFromTypeAndString(NodeAttributeType type, string valueStr)
         {
             return type switch
             {
                 NodeAttributeType.Int => int.TryParse(valueStr, out int i) ? new NodeAttributeValue(i) : null,
-                NodeAttributeType.Float => float.TryParse(valueStr, out float f) ? new NodeAttributeValue(f) : null,
+                NodeAttributeType.Float => float.TryParse(valueStr, NumberStyles.Float, CultureInfo.InvariantCulture, out float f) ? new NodeAttributeValue(f) : null,
                 NodeAttributeType.Bool => bool.TryParse(valueStr, out bool b) ? new NodeAttributeValue(b) : null,
                 NodeAttributeType.Char => valueStr.Length == 1 ? new NodeAttributeValue(valueStr[0]) : null,
                 NodeAttributeType.String => null,
@@ -219,6 +251,20 @@ namespace Threadle.Core.Utilities
             };
 
         /// <summary>
+        /// Returns the <see cref="NodeAttributeStorage"/> corresponding to the given string ('sparse' or 'dense'),
+        /// or null if not recognized.
+        /// </summary>
+        /// <param name="storageName">The textual representation of the storage mode.</param>
+        /// <returns>The <see cref="NodeAttributeStorage"/>, or null if not recognized.</returns>
+        internal static NodeAttributeStorage? GetAttributeStorage(string storageName)
+            => storageName.Trim().ToLowerInvariant() switch
+            {
+                "sparse" => NodeAttributeStorage.Sparse,
+                "dense" => NodeAttributeStorage.Dense,
+                _ => null
+            };
+
+        /// <summary>
         /// Adjusts the connection value based on the specified edge type.
         /// </summary>
         /// <param name="value">The input value to be adjusted.</param>
@@ -260,7 +306,7 @@ namespace Threadle.Core.Utilities
             float[,] data = new float[nbrRows - startOffset, nbrCols - startOffset];
             for (int r = 0; r < nbrRows - startOffset; r++)
                 for (int c = 0; c < nbrCols - startOffset; c++)
-                    float.TryParse(cells[r + startOffset, c + startOffset], out data[r, c]);
+                    float.TryParse(cells[r + startOffset, c + startOffset], NumberStyles.Float, CultureInfo.InvariantCulture, out data[r, c]);
             return data;
         }
 
@@ -424,17 +470,18 @@ namespace Threadle.Core.Utilities
         {
             if (list.Count < 2)
                 return;
-            list.Sort((a, b) => a.partnerNodeId.CompareTo(b.partnerNodeId));
-
-            int write = 1;
-            for (int read = 1; read < list.Count; read++)
-            {
-                uint v = list[read].partnerNodeId;
-                if (v != list[read - 1].partnerNodeId)
+            // Keep the first occurrence of each partner (insertion order = order in the imported file), so
+            // a tie listed twice with different values keeps its first value - and keeps the same value in
+            // both of its edgesets (outbound at one node, inbound/connection at the other), since both
+            // receive the duplicates in the same order. Then sort by partner as before.
+            var seen = new HashSet<uint>(list.Count);
+            int write = 0;
+            for (int read = 0; read < list.Count; read++)
+                if (seen.Add(list[read].partnerNodeId))
                     list[write++] = list[read];
-            }
             if (write < list.Count)
                 list.RemoveRange(write, list.Count - write);
+            list.Sort((a, b) => a.partnerNodeId.CompareTo(b.partnerNodeId));
         }
 
         /// <summary>

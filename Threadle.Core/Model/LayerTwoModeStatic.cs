@@ -100,8 +100,7 @@ namespace Threadle.Core.Model
             ["Mode"] = 2,
             ["Static"] = true,
             ["NbrHyperedges"] = _hyperedgeNames.Length,
-            ["NbrAffiliations"] = _hyperedgeNodeIdsFlat.Length,
-            ["EstimatedMemory"] = Misc.FormatBytes(GetEstimatedBytes())
+            ["NbrAffiliations"] = _hyperedgeNodeIdsFlat.Length
         };
 
         /// <summary>
@@ -162,6 +161,19 @@ namespace Threadle.Core.Model
                 hyperedgeNodeIdsList.ToArray(), mapper, offsetNodeIds, nodeIdHyperedgesList.ToArray());
 
         }
+
+        /// <summary>
+        /// Wraps already-built CSR arrays into a LayerTwoModeStatic. Used by FileSerializerBin's
+        /// two-pass binary loader, which builds these arrays directly from file bytes across two
+        /// passes (count, then fill) without ever holding a full per-layer row list or the
+        /// Dictionary&lt;uint, List&lt;int&gt;&gt; node-to-hyperedge adjacency structure that
+        /// <see cref="FromHyperedgeRows"/> builds as an intermediate step. The caller must have
+        /// already sorted+deduplicated each hyperedge's own node-id slice (ascending) - the same
+        /// invariant <see cref="FromHyperedgeRows"/> establishes via <see cref="Misc.DeduplicateUintList"/> -
+        /// since GetEdgeValue/CheckEdgeExists rely on it via binary search.
+        /// </summary>
+        internal static LayerTwoModeStatic FromPrebuiltCsr(string name, string[] hyperedgeNames, int[] offsetsHyperedges, uint[] hyperedgeNodeIdsFlat, Dictionary<uint, int> mapper, int[] offsetsNodeIds, int[] nodeIdHyperedgesFlat)
+            => new(name, hyperedgeNames, offsetsHyperedges, hyperedgeNodeIdsFlat, mapper, offsetsNodeIds, nodeIdHyperedgesFlat);
 
         public static LayerTwoModeStatic FromDynamic(LayerTwoMode source)
         {
@@ -363,7 +375,9 @@ namespace Threadle.Core.Model
             }
             else
             {
-                // Multiple hyperedges: two-step proportional pick weighted by (size-1)
+                // Multiple hyperedges: draw a co-member in proportion to shared hyperedges (hyperedge by size-1,
+                // then a random other member), accept it with probability 1 / (shared hyperedges), else redraw:
+                // uniform over distinct co-members
                 int total = 0;
                 for (int k = nStart; k < nEnd; k++)
                 {
@@ -371,23 +385,46 @@ namespace Threadle.Core.Model
                     total += _offsetsHyperedges[h + 1] - _offsetsHyperedges[h] - 1;
                 }
                 if (total == 0) return null;
-                int r = Misc.Random.Next(total);
-                int offset = 0;
-                for (int k = nStart; k < nEnd; k++)
+                // Each attempt costs about one pass over nodeId's hyperedges; once the attempts together have cost
+                // as much as listing all co-members (total), pick from the de-duplicated list instead. Still exactly
+                // uniform: whether that happens depends only on the number of rejections, not on what was drawn.
+                long budget = total;
+                int attemptCost = nEnd - nStart + 1;
+                while (true)
                 {
-                    int h = _nodeIdHyperedgesFlat[k];
-                    int hStart = _offsetsHyperedges[h];
-                    int hCount = _offsetsHyperedges[h + 1] - hStart - 1;
-                    if (r < offset + hCount)
+                    if ((budget -= attemptCost) < 0)
                     {
-                        int hSize = hCount + 1;
-                        uint pick;
-                        do { pick = _hyperedgeNodeIdsFlat[hStart + Misc.Random.Next(hSize)]; } while (pick == nodeId);
-                        return pick;
+                        uint[] alters = GetNodeAlters(nodeId, EdgeTraversal.Both);
+                        return alters.Length == 0 ? null : alters[Misc.Random.Next(alters.Length)];
                     }
-                    offset += hCount;
+                    int r = Misc.Random.Next(total);
+                    int offset = 0;
+                    uint pick = nodeId;
+                    for (int k = nStart; k < nEnd; k++)
+                    {
+                        int h = _nodeIdHyperedgesFlat[k];
+                        int hStart = _offsetsHyperedges[h];
+                        int hCount = _offsetsHyperedges[h + 1] - hStart - 1;
+                        if (r < offset + hCount)
+                        {
+                            int hSize = hCount + 1;
+                            do { pick = _hyperedgeNodeIdsFlat[hStart + Misc.Random.Next(hSize)]; } while (pick == nodeId);
+                            break;
+                        }
+                        offset += hCount;
+                    }
+                    // Shared hyperedges: members of each hyperedge are sorted, so a binary search per hyperedge
+                    int shared = 0;
+                    for (int k = nStart; k < nEnd; k++)
+                    {
+                        int h = _nodeIdHyperedgesFlat[k];
+                        int hStart = _offsetsHyperedges[h];
+                        if (Array.BinarySearch(_hyperedgeNodeIdsFlat, hStart, _offsetsHyperedges[h + 1] - hStart, pick) >= 0)
+                            shared++;
+                    }
+                    if (shared <= 1 || Misc.Random.Next(shared) == 0)
+                        return pick;
                 }
-                return null;
             }
         }
 
@@ -499,22 +536,36 @@ namespace Threadle.Core.Model
 
         /// <summary>
         /// Create a new filtered version of this layer that only includes affiliations with the nodes
-        /// in the provided Nodeset
+        /// in the provided Nodeset. Hyperedges left with no members are dropped (and the remaining ones
+        /// renumbered) unless <paramref name="keepEmptyHyperedges"/> is true; hyperedges with one or more
+        /// remaining members are always kept.
         /// </summary>
         /// <returns>A copy of the current <see cref="ILayer"/> object.</returns>
-        public ILayer CreateFilteredCopy(Nodeset nodeset)
+        public ILayer CreateFilteredCopy(Nodeset nodeset, bool keepEmptyHyperedges = false)
         {
-            var newOffsetHyperedges = new int[_hyperedgeNames.Length + 1];
+            int nbrHyperedges = _hyperedgeNames.Length;
+            var newIndex = new int[nbrHyperedges]; // old hyperedge index -> new index, -1 if dropped
+            var newNames = new List<string>(nbrHyperedges);
+            var newOffsetHyperedgesList = new List<int>(nbrHyperedges + 1);
             var newHyperedgeNodeIds = new List<uint>(_hyperedgeNodeIdsFlat.Length);
 
-            for (int h = 0; h < _hyperedgeNames.Length; h++)
+            for (int h = 0; h < nbrHyperedges; h++)
             {
-                newOffsetHyperedges[h] = newHyperedgeNodeIds.Count;
+                int start = newHyperedgeNodeIds.Count;
                 for (int j = _offsetsHyperedges[h]; j < _offsetsHyperedges[h + 1]; j++)
                     if (nodeset.Contains(_hyperedgeNodeIdsFlat[j]))
                         newHyperedgeNodeIds.Add(_hyperedgeNodeIdsFlat[j]);
+                if (newHyperedgeNodeIds.Count == start && !keepEmptyHyperedges)
+                {
+                    newIndex[h] = -1;
+                    continue;
+                }
+                newIndex[h] = newNames.Count;
+                newNames.Add(_hyperedgeNames[h]);
+                newOffsetHyperedgesList.Add(start);
             }
-            newOffsetHyperedges[_hyperedgeNames.Length] = newHyperedgeNodeIds.Count;
+            newOffsetHyperedgesList.Add(newHyperedgeNodeIds.Count);
+            int[] newOffsetHyperedges = newOffsetHyperedgesList.ToArray();
 
             var newMapper = new Dictionary<uint, int>(_nodeIdToIndexMapper.Count);
             var newOffsetNodeIds = new List<int> { 0 };
@@ -527,11 +578,17 @@ namespace Threadle.Core.Model
                 int i = _nodeIdToIndexMapper[egoId];
                 newMapper[egoId] = newMapper.Count;
                 for (int k = _offsetsNodeIds[i]; k < _offsetsNodeIds[i + 1]; k++)
-                    newNodeIdHyperedges.Add(_nodeIdHyperedgesFlat[k]);
+                {
+                    // A node in the nodeset belongs only to hyperedges it keeps non-empty, so this is
+                    // never -1; checked anyway
+                    int nh = newIndex[_nodeIdHyperedgesFlat[k]];
+                    if (nh >= 0)
+                        newNodeIdHyperedges.Add(nh);
+                }
                 newOffsetNodeIds.Add(newNodeIdHyperedges.Count);
             }
 
-            return new LayerTwoModeStatic(Name + "_filtered", _hyperedgeNames, newOffsetHyperedges, newHyperedgeNodeIds.ToArray(), newMapper, newOffsetNodeIds.ToArray(), newNodeIdHyperedges.ToArray());
+            return new LayerTwoModeStatic(Name + "_filtered", newNames.ToArray(), newOffsetHyperedges, newHyperedgeNodeIds.ToArray(), newMapper, newOffsetNodeIds.ToArray(), newNodeIdHyperedges.ToArray());
         }
 
         /// <summary>

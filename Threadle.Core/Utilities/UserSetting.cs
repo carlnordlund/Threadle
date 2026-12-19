@@ -8,27 +8,6 @@
     {
         #region Properties
         /// <summary>
-        /// Setting for whether a NodeCache should be kept active (true) or only generated on-the-fly when needed (false).
-        /// An active NodeCache makes it slightly faster to iterate a nodeset, at the expense of storing all node ids in a separate array.
-        /// </summary>
-        public static bool NodeCache { get; set; } = true;
-
-        /// <summary>
-        /// Setting for whether the adding of multiedges should be checked and blocked (true) or not (false).
-        /// When active, it is not possible to add a new edge between two nodes if there is already one there.
-        /// </summary>
-        public static bool BlockMultiedges { get; set; } = true;
-
-        /// <summary>
-        /// Setting determining if the storing of directed edges (in directed 1-mode layers) should only
-        /// be stored as outgoing edges, i.e. so that an ego node only has references to nodes that it has
-        /// connections TO, not the nodes that the ego node has connections FROM. This might be useful for some
-        /// operations, e.g. for random walkers in layers with directed edges, where it then lowers the memory
-        /// footprint by half. This only has an effect on directed 1-mode layers.
-        /// </summary>
-        public static bool OnlyOutboundEdges { get; set; } = false;
-
-        /// <summary>
         /// Setting for the maximum number of threads that parallelized methods (e.g. betweenness centrality)
         /// are allowed to use concurrently (the 'maxthreads' setting). -1 (the default) means unconstrained,
         /// i.e. .NET decides based on the number of available cores. Any other value must be a positive
@@ -59,23 +38,6 @@
         {
             switch (key)
             {
-                case "nodecache":
-                    if (!Misc.TryConvertToBool(value, out bool nodeCacheValue))
-                        return OperationResult.Fail("InvalidValue", $"Setting 'nodecache' requires a boolean value ('true'/'false'), got '{value}'.");
-                    NodeCache = nodeCacheValue;
-                    break;
-                case "blockmultiedges":
-                    if (!Misc.TryConvertToBool(value, out bool blockMultiedgesValue))
-                        return OperationResult.Fail("InvalidValue", $"Setting 'blockmultiedges' requires a boolean value ('true'/'false'), got '{value}'.");
-                    BlockMultiedges = blockMultiedgesValue;
-                    break;
-
-                case "onlyoutboundedges":
-                    if (!Misc.TryConvertToBool(value, out bool onlyOutboundEdgesValue))
-                        return OperationResult.Fail("InvalidValue", $"Setting 'onlyoutboundedges' requires a boolean value ('true'/'false'), got '{value}'.");
-                    OnlyOutboundEdges = onlyOutboundEdgesValue;
-                    break;
-
                 case "maxthreads":
                     if (!Misc.TryConvertToInt(value, out int maxThreadsValue))
                         return OperationResult.Fail("InvalidValue", $"Setting 'maxthreads' requires an integer value, got '{value}'.");

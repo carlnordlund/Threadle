@@ -29,23 +29,42 @@ namespace Threadle.Core.Analysis
         /// runs. resolution behaves as in CommunityDetectionLouvain (this uses the same
         /// resolution-scaled modularity objective, not the CPM objective from the original paper, so
         /// results are directly comparable to Louvain's). Directed layers are symmetrized and
-        /// multiple layers combine via summed edge weight, matching CommunityDetectionLouvain; only
-        /// 1-mode layers are accepted — project 2-mode layers first. Returns a summary with
-        /// NbrCommunities, CommunitySizes (descending), the achieved Modularity score Q, and
-        /// NumRestarts. When numRestarts &gt; 1, runs that many independent restarts in parallel
-        /// across up to 'maxthreads' threads (see 'setting()') and keeps the highest-modularity
-        /// result — a way to escape local optima that a single run can get stuck in. Exact
-        /// reproducibility via randomseed() across restarts is only guaranteed when maxthreads is
-        /// set to 1.
+        /// multiple layers combine via summed edge weight, matching CommunityDetectionLouvain.
+        /// layerNames may instead be a single 2-mode layer on its own, not combined with other
+        /// layers (pseudo-projected: traversed node-hyperedge-node directly, without materializing
+        /// a 1-mode projection; tie strength is always count-weighted, matching
+        /// eigenvectorcentrality()'s convention — no binary option. Local moving itself (shared by
+        /// count and a hypothetical binary alike) already costs O(Σ hyperedge sizes²) per sweep,
+        /// not O(Σ hyperedge sizes): it calls the non-memoized GetNodeAltersWithWeights once per
+        /// node per sweep, the same aggregate cost degree()/pagerank() carry, repeated every sweep
+        /// until convergence — so level 0's real cost is O(sweeps·Σ hyperedge sizes²), not the
+        /// linear cost a "nothing materialized" framing alone might suggest. Binary would cost
+        /// about the same there; what it would add is at aggregation (BuildFirstAggregationTwoMode's
+        /// per-hyperedge histogram discards individual pair identity), needing one further
+        /// O(Σ hyperedge sizes²) pass to recover it — real, but smaller than local moving's own
+        /// recurring cost, which is paid either way). On a 2-mode layer, only the first
+        /// (hyperedge-direct) level skips the usual refinement step, so its internal-connectivity
+        /// guarantee is not established for communities formed entirely within that first pass —
+        /// refinement (and its connectivity guarantee) applies normally from the first aggregation
+        /// onward. Returns a summary with NbrCommunities, CommunitySizes (descending),
+        /// the achieved Modularity score Q, and NumRestarts. When numRestarts &gt; 1, runs that
+        /// many independent restarts in parallel across up to 'maxthreads' threads (see
+        /// 'setting()') and keeps the highest-modularity result — a way to escape local optima
+        /// that a single run can get stuck in. Exact reproducibility via randomseed() across
+        /// restarts is only guaranteed when maxthreads is set to 1.
         /// </summary>
-        public static OperationResult<Dictionary<string, object>> CommunityDetectionLeiden(Network network, string[]? layerNames, string? attrName = null, double resolution = 1.0, double randomness = 0.01, int numRestarts = 1)
+        public static OperationResult<Dictionary<string, object>> CommunityDetectionLeiden(Network network, string[]? layerNames, string? attrName = null, double resolution = 1.0, double randomness = 0.01, int numRestarts = 1, int maxSweeps = 0)
         {
-            if (!TryResolveOneModeLayersForCommunityDetection(network, layerNames, out var oneModes, out var err))
+            if (maxSweeps < 0)
+                return OperationResult<Dictionary<string, object>>.Fail("InvalidArgument", "'maxsweeps' must be 0 (no limit) or a positive number of sweeps.");
+            if (!TryResolveLayersForCommunityDetection(network, layerNames, out var oneModes, out var twoMode, out var err))
                 return err!;
 
             attrName = ResolveCommunityAttrName(layerNames, attrName);
             uint[] nodeIds = network.Nodeset.NodeIdArray;
-            var (communities, modularity) = CommunityFunctions.LeidenCommunities(nodeIds, oneModes, resolution, randomness, numRestarts);
+            var (communities, modularity) = twoMode != null
+                ? CommunityFunctions.LeidenCommunitiesTwoMode(nodeIds, twoMode, resolution, randomness, numRestarts, maxSweeps)
+                : CommunityFunctions.LeidenCommunities(nodeIds, oneModes, resolution, randomness, numRestarts, maxSweeps);
             return StoreCommunityResult(network, attrName, communities, modularity, numRestarts);
         }
 
@@ -54,8 +73,20 @@ namespace Threadle.Core.Analysis
         /// specified 1-mode layer(s), storing the community index as an integer node attribute.
         /// Directed layers are symmetrized (arcs in both directions accumulate into an undirected
         /// weight) since modularity optimization is inherently undirected — the same convention
-        /// used by Constraint/EffectiveSize. Multiple layers combine via summed edge weight; only
-        /// 1-mode layers are accepted — project 2-mode layers first.
+        /// used by Constraint/EffectiveSize. Multiple layers combine via summed edge weight.
+        /// layerNames may instead be a single 2-mode layer on its own, not combined with other
+        /// layers (pseudo-projected: traversed node-hyperedge-node directly, without materializing
+        /// a 1-mode projection; tie strength is always count-weighted, matching
+        /// eigenvectorcentrality()'s convention — no binary option. Local moving itself (shared by
+        /// count and a hypothetical binary alike) already costs O(Σ hyperedge sizes²) per sweep,
+        /// not O(Σ hyperedge sizes): it calls the non-memoized GetNodeAltersWithWeights once per
+        /// node per sweep, the same aggregate cost degree()/pagerank() carry, repeated every sweep
+        /// until convergence — so level 0's real cost is O(sweeps·Σ hyperedge sizes²), not the
+        /// linear cost a "nothing materialized" framing alone might suggest. Binary would cost
+        /// about the same there; what it would add is at aggregation (BuildFirstAggregationTwoMode's
+        /// per-hyperedge histogram discards individual pair identity), needing one further
+        /// O(Σ hyperedge sizes²) pass to recover it — real, but smaller than local moving's own
+        /// recurring cost, which is paid either way).
         /// resolution (default 1.0 = standard modularity) scales the null-model term: values above
         /// 1 favor more, smaller communities; values below 1 favor fewer, larger ones (Reichardt &amp;
         /// Bornholdt 2006). Returns a summary with NbrCommunities, CommunitySizes (descending), the
@@ -64,15 +95,50 @@ namespace Threadle.Core.Analysis
         /// keeps the highest-modularity result — a way to escape local optima that a single run can
         /// get stuck in. Exact reproducibility via randomseed() across restarts is only guaranteed
         /// when maxthreads is set to 1.
-        /// </summary>
-        public static OperationResult<Dictionary<string, object>> CommunityDetectionLouvain(Network network, string[]? layerNames, string? attrName = null, double resolution = 1.0, int numRestarts = 1)
+        /// maxSweeps (default 0 = no limit) caps local-moving sweeps per level; the same option exists
+        /// for Leiden, LPAm and PLM (where it replaces PLM's own default cap of 32). See the
+        /// communitydetection() CLI description for when it helps.
+        /// /// </summary>
+        public static OperationResult<Dictionary<string, object>> CommunityDetectionLouvain(Network network, string[]? layerNames, string? attrName = null, double resolution = 1.0, int numRestarts = 1, int maxSweeps = 0)
         {
-            if (!TryResolveOneModeLayersForCommunityDetection(network, layerNames, out var oneModes, out var err))
+            if (maxSweeps < 0)
+                return OperationResult<Dictionary<string, object>>.Fail("InvalidArgument", "'maxsweeps' must be 0 (no limit) or a positive number of sweeps.");
+            if (!TryResolveLayersForCommunityDetection(network, layerNames, out var oneModes, out var twoMode, out var err))
                 return err!;
 
             attrName = ResolveCommunityAttrName(layerNames, attrName);
             uint[] nodeIds = network.Nodeset.NodeIdArray;
-            var (communities, modularity) = CommunityFunctions.LouvainCommunities(nodeIds, oneModes, resolution, numRestarts);
+            var (communities, modularity) = twoMode != null
+                ? CommunityFunctions.LouvainCommunitiesTwoMode(nodeIds, twoMode, resolution, numRestarts, maxSweeps)
+                : CommunityFunctions.LouvainCommunities(nodeIds, oneModes, resolution, numRestarts, maxSweeps);
+            return StoreCommunityResult(network, attrName, communities, modularity, numRestarts);
+        }
+
+        /// <summary>
+        /// Detects communities with the parallel Louvain method (PLM; Staudt &amp; Meyerhenke 2016, as in
+        /// NetworKit): Louvain's multi-level local moving and aggregation, but with each local-moving sweep
+        /// processing nodes in parallel across up to 'maxthreads' threads (see 'setting()'), sharing one
+        /// community assignment without locking around each move. Faster than 'louvain' on multi-core
+        /// machines, with modularity typically close to it; because threads see each other's moves at
+        /// slightly different times, results can differ between runs even with the same randomseed(),
+        /// unless maxthreads is 1. Accepts the same layers as <see cref="CommunityDetectionLouvain"/>
+        /// (1-mode layers combined and symmetrized, or a single 2-mode layer on its own, count-weighted)
+        /// and the same resolution. numRestarts runs are done one after another (each is already
+        /// parallel), keeping the highest-modularity result. Returns NbrCommunities, CommunitySizes
+        /// (descending), Modularity and NumRestarts.
+        /// </summary>
+        public static OperationResult<Dictionary<string, object>> CommunityDetectionPLM(Network network, string[]? layerNames, string? attrName = null, double resolution = 1.0, int numRestarts = 1, int maxSweeps = 0)
+        {
+            if (maxSweeps < 0)
+                return OperationResult<Dictionary<string, object>>.Fail("InvalidArgument", "'maxsweeps' must be 0 (no limit) or a positive number of sweeps.");
+            if (!TryResolveLayersForCommunityDetection(network, layerNames, out var oneModes, out var twoMode, out var err))
+                return err!;
+
+            attrName = ResolveCommunityAttrName(layerNames, attrName);
+            uint[] nodeIds = network.Nodeset.NodeIdArray;
+            var (communities, modularity) = twoMode != null
+                ? CommunityFunctions.PlmCommunitiesTwoMode(nodeIds, twoMode, resolution, numRestarts, maxSweeps)
+                : CommunityFunctions.PlmCommunities(nodeIds, oneModes, resolution, numRestarts, maxSweeps);
             return StoreCommunityResult(network, attrName, communities, modularity, numRestarts);
         }
 
@@ -84,7 +150,10 @@ namespace Threadle.Core.Analysis
         /// maxIterations passes are reached (a cap is required since, unlike Louvain's local-moving
         /// phase, label propagation has no guarantee of convergence). Directed layers are
         /// symmetrized and multiple layers combine via summed edge weight, matching
-        /// CommunityDetectionLouvain; only 1-mode layers are accepted — project 2-mode layers first.
+        /// CommunityDetectionLouvain. layerNames may instead be a single 2-mode layer on its own,
+        /// not combined with other layers (pseudo-projected: traversed node-hyperedge-node
+        /// directly, without materializing a 1-mode projection; tie strength is always
+        /// count-weighted — no binary option, for the same reason as CommunityDetectionLouvain).
         /// Returns a summary with NbrCommunities, CommunitySizes (descending), the achieved
         /// Modularity score Q of the resulting partition (reported for comparability with other
         /// methods, not something this method optimizes for), and NumRestarts. When numRestarts &gt; 1,
@@ -95,12 +164,14 @@ namespace Threadle.Core.Analysis
         /// </summary>
         public static OperationResult<Dictionary<string, object>> CommunityDetectionLabelPropagation(Network network, string[]? layerNames, string? attrName = null, int maxIterations = 100, int numRestarts = 1)
         {
-            if (!TryResolveOneModeLayersForCommunityDetection(network, layerNames, out var oneModes, out var err))
+            if (!TryResolveLayersForCommunityDetection(network, layerNames, out var oneModes, out var twoMode, out var err))
                 return err!;
 
             attrName = ResolveCommunityAttrName(layerNames, attrName);
             uint[] nodeIds = network.Nodeset.NodeIdArray;
-            var (communities, modularity) = CommunityFunctions.LabelPropagationCommunities(nodeIds, oneModes, maxIterations, numRestarts);
+            var (communities, modularity) = twoMode != null
+                ? CommunityFunctions.LabelPropagationCommunitiesTwoMode(nodeIds, twoMode, maxIterations, numRestarts)
+                : CommunityFunctions.LabelPropagationCommunities(nodeIds, oneModes, maxIterations, numRestarts);
             return StoreCommunityResult(network, attrName, communities, modularity, numRestarts);
         }
 
@@ -116,21 +187,28 @@ namespace Threadle.Core.Analysis
         /// CommunityDetectionLouvain, LPAm runs a single level with no aggregation step afterwards,
         /// so it typically finds more, smaller communities than Louvain since it cannot escape local
         /// optima the same way. Directed layers are symmetrized and multiple layers combine via
-        /// summed edge weight, matching CommunityDetectionLouvain; only 1-mode layers are accepted —
-        /// project 2-mode layers first. Returns a summary with NbrCommunities, CommunitySizes
+        /// summed edge weight, matching CommunityDetectionLouvain. layerNames may instead be a
+        /// single 2-mode layer on its own, not combined with other layers (pseudo-projected:
+        /// traversed node-hyperedge-node directly, without materializing a 1-mode projection; tie
+        /// strength is always count-weighted — no binary option, for the same reason as
+        /// CommunityDetectionLouvain). Returns a summary with NbrCommunities, CommunitySizes
         /// (descending), the achieved Modularity score Q, and NumRestarts. When numRestarts &gt; 1,
         /// runs that many independent restarts in parallel across up to 'maxthreads' threads (see
         /// 'setting()') and keeps the highest-modularity result. Exact reproducibility via
         /// randomseed() across restarts is only guaranteed when maxthreads is set to 1.
         /// </summary>
-        public static OperationResult<Dictionary<string, object>> CommunityDetectionLPAm(Network network, string[]? layerNames, string? attrName = null, int numRestarts = 1)
+        public static OperationResult<Dictionary<string, object>> CommunityDetectionLPAm(Network network, string[]? layerNames, string? attrName = null, int numRestarts = 1, int maxSweeps = 0)
         {
-            if (!TryResolveOneModeLayersForCommunityDetection(network, layerNames, out var oneModes, out var err))
+            if (maxSweeps < 0)
+                return OperationResult<Dictionary<string, object>>.Fail("InvalidArgument", "'maxsweeps' must be 0 (no limit) or a positive number of sweeps.");
+            if (!TryResolveLayersForCommunityDetection(network, layerNames, out var oneModes, out var twoMode, out var err))
                 return err!;
 
             attrName = ResolveCommunityAttrName(layerNames, attrName);
             uint[] nodeIds = network.Nodeset.NodeIdArray;
-            var (communities, modularity) = CommunityFunctions.LPAmCommunities(nodeIds, oneModes, numRestarts);
+            var (communities, modularity) = twoMode != null
+                ? CommunityFunctions.LPAmCommunitiesTwoMode(nodeIds, twoMode, numRestarts, maxSweeps)
+                : CommunityFunctions.LPAmCommunities(nodeIds, oneModes, numRestarts, maxSweeps);
             return StoreCommunityResult(network, attrName, communities, modularity, numRestarts);
         }
 
@@ -206,14 +284,13 @@ namespace Threadle.Core.Analysis
         /// </summary>
         public static OperationResult Eccentricity(Network network, string layerName, string? attrName = null, EdgeTraversal traversal = EdgeTraversal.Out)
         {
-            var lr = network.GetOneModeLayerForRead(layerName);
+            var lr = network.GetLayer(layerName);
             if (!lr.Success)
                 return OperationResult.Fail(lr.Code, lr.Message);
             uint[] nodeIds = network.Nodeset.NodeIdArray;
             var ecc = NetworkLevelFunctions.Eccentricity(nodeIds, lr.Value!, traversal);
             attrName = string.IsNullOrEmpty(attrName) ? "eccentricity" : attrName;
-            var attrDict = ecc.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.ToString());
-            return network.Nodeset.DefineAndSetNodeAttributeValues(attrName, attrDict, NodeAttributeType.Int);
+            return network.Nodeset.DefineAndSetNodeAttributeValues(attrName, ecc);
         }
 
         /// <summary>
@@ -237,17 +314,30 @@ namespace Threadle.Core.Analysis
         /// directed layers, 'traversal' controls which direction BFS follows; unreachable pairs
         /// (possible even within the giant component when following direction) are simply
         /// excluded from both statistics.
+        ///
+        /// diameterOnly (default false, only consulted when sampleSize is 0) trades AvgDistance/
+        /// PairsConsidered away for a faster diameter-only computation, since AvgDistance
+        /// inherently needs a full BFS from every node regardless of whether only the diameter is
+        /// wanted - a genuine opt-in, not a transparent speed-up of the default (unchanged) mode.
+        /// When the layer/traversal combination is effectively symmetric (a 2-mode layer, a
+        /// symmetric 1-mode layer, or traversal=Both), combines iFUB (Crescenzi, Grossi, Habib, Lanzi &amp;
+        /// Marino 2013) and BoundingDiameters (Takes &amp; Kosters 2011), sharing eccentricity bounds - exact,
+        /// usually needing far fewer BFS runs than nodes on real-world graphs (no improved worst-case bound - e.g. a path
+        /// graph still needs most nodes examined, so this is an empirical/typical-case win, not an
+        /// asymptotic one). Otherwise falls back to the same exhaustive pass as the default mode,
+        /// same cost, just without AvgDistance/PairsConsidered in the result. Either way, the
+        /// result also carries Algorithm ("iFUB+BoundingDiameters" or "AllPairs") so a caller can see which path ran.
         /// </summary>
-        public static OperationResult<Dictionary<string, object>> Diameter(Network network, string layerName, int sampleSize = 0, int numSweeps = 4, EdgeTraversal traversal = EdgeTraversal.Out)
+        public static OperationResult<Dictionary<string, object>> Diameter(Network network, string layerName, int sampleSize = 0, int numSweeps = 4, EdgeTraversal traversal = EdgeTraversal.Out, bool diameterOnly = false)
         {
             if (network.Nodeset.Count == 0)
                 return OperationResult<Dictionary<string, object>>.Fail("NodesMissing", "Network has no nodes.");
-            var lr = network.GetOneModeLayerForRead(layerName);
+            var lr = network.GetLayer(layerName);
             if (!lr.Success)
                 return OperationResult<Dictionary<string, object>>.Fail(lr.Code, lr.Message);
             var diameterResult = sampleSize > 0
                 ? NetworkLevelFunctions.DiameterSampled(network.Nodeset.NodeIdArray, lr.Value!, traversal, sampleSize, numSweeps)
-                : NetworkLevelFunctions.Diameter(network.Nodeset.NodeIdArray, lr.Value!, traversal);
+                : NetworkLevelFunctions.Diameter(network.Nodeset.NodeIdArray, lr.Value!, traversal, diameterOnly);
             return OperationResult<Dictionary<string, object>>.Ok(diameterResult);
         }
 
@@ -315,146 +405,113 @@ namespace Threadle.Core.Analysis
         }
 
         /// <summary>
-        /// Computes Burt's constraint for each node in the specified 1-mode layer(s) and stores
-        /// the result as a float node attribute. Constraint C(i) = Σ_j (p_ij + Σ_q p_iq p_qj)²
-        /// where p_ij is i's proportion of interaction with j. Ranges from ~0 (broker, many
-        /// structural holes) to ~1 (fully embedded in dense clique). Only 1-mode layers are
-        /// accepted — project 2-mode layers first. Burt's formula has no defined treatment of a
-        /// tie from a node to itself, so a layer where selfties are allowed is always refused,
-        /// even if it has none. The per-node O(k²) computation (shared with EffectiveSize) runs
-        /// in parallel across up to 'maxthreads' threads (see 'setting()').
+        /// Computes Burt's constraint for each node in the specified layer(s) and stores the
+        /// result as a float node attribute. Constraint C(i) = Σ_j (p_ij + Σ_q p_iq p_qj)² where
+        /// p_ij is i's proportion of interaction with j. Ranges from ~0 (broker, many structural
+        /// holes) to ~1 (fully embedded in dense clique). Accepts any number of 1-mode layers, or
+        /// a single 2-mode layer on its own (pseudo-projected: traversed node-hyperedge-node
+        /// directly, without materializing a 1-mode projection; tie strength is the
+        /// count-weighted shared-hyperedge count). Because a 2-mode ego network is every
+        /// co-member and the per-ego cost grows with the square of that count, a 2-mode layer
+        /// requires samplesize > 0: only that many randomly sampled nodes get an (exact, not
+        /// approximated) value, and all others are left unset. Burt's formula has no defined
+        /// treatment of a tie from a node to itself, so a 1-mode layer where selfties are allowed
+        /// is always refused, even if it has none. The per-node O(k²) computation (shared with
+        /// EffectiveSize) runs in parallel across up to 'maxthreads' threads (see 'setting()').
         /// Reference: Burt (1992) Structural Holes; Burt (2004) doi:10.1086/421787.
         /// </summary>
-        public static OperationResult Constraint(Network network, string[]? layerNames, string? attrName = null)
+        public static OperationResult Constraint(Network network, string[]? layerNames, string? attrName = null, int sampleSize = 0)
         {
-            if (network.Nodeset.Count == 0)
-                return OperationResult.Fail("NodesMissing", "Network has no nodes.");
-
-            List<ILayerOneMode> oneModes = [];
-            if (layerNames == null)
-            {
-                foreach (var (name, layer) in network.Layers)
-                {
-                    if (layer is ILayerTwoMode)
-                        return OperationResult.Fail("InvalidLayerType",
-                            $"Layer '{name}' is a 2-mode layer. Constraint requires 1-mode layers — use projecttwomodetoonemode() first.");
-                    if (layer is ILayerOneMode lom)
-                    {
-                        if (lom.Selfties)
-                            return OperationResult.Fail("LayerAllowsSelfties",
-                                $"Layer '{name}' allows selfties. Burt's constraint has no defined treatment of a tie from a node to itself, so it is refused for any layer where selfties are allowed — even if none are actually present.");
-                        oneModes.Add(lom);
-                    }
-                }
-            }
-            else
-            {
-                foreach (string name in layerNames)
-                {
-                    var lr = network.GetLayer(name);
-                    if (!lr.Success) return OperationResult.Fail(lr.Code, lr.Message);
-                    if (lr.Value is ILayerTwoMode)
-                        return OperationResult.Fail("InvalidLayerType",
-                            $"Layer '{name}' is a 2-mode layer. Constraint requires 1-mode layers.");
-                    if (lr.Value is ILayerOneMode lom)
-                    {
-                        if (lom.Selfties)
-                            return OperationResult.Fail("LayerAllowsSelfties",
-                                $"Layer '{name}' allows selfties. Burt's constraint has no defined treatment of a tie from a node to itself, so it is refused for any layer where selfties are allowed — even if none are actually present.");
-                        oneModes.Add(lom);
-                    }
-                }
-            }
-            if (oneModes.Count == 0)
-                return OperationResult.Fail("NoLayers", "No 1-mode layers found.");
+            var resolved = ResolveStructuralHolesLayers(network, layerNames, "Constraint", out var oneModes, out var twoMode);
+            if (!resolved.Success)
+                return OperationResult.Fail(resolved.Code, resolved.Message);
 
             string layerTag = layerNames?.Length == 1 ? layerNames[0] + "_" : (layerNames == null ? "" : "multilayer_");
             attrName = !string.IsNullOrEmpty(attrName) ? attrName : layerTag + "constraint";
 
-            uint[] nodeIds = network.Nodeset.NodeIdArray;
-            var (c, _) = LocalStructureFunctions.StructuralHoles(nodeIds, oneModes);
-            var attrDict = c.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
-            return network.Nodeset.DefineAndSetNodeAttributeValues(attrName, attrDict, NodeAttributeType.Float);
+            Dictionary<uint, double> c;
+            if (twoMode != null)
+            {
+                if (sampleSize <= 0)
+                    return OperationResult.Fail("SampleSizeRequired",
+                        "Constraint on a 2-mode layer requires samplesize > 0: a 2-mode ego network's cost grows with the square of its (potentially large) projected degree, so an exact value for every node isn't offered.");
+                uint[] sampledIds = CentralityFunctions.SampleNodes(network.Nodeset.NodeIdArray, sampleSize);
+                (c, _) = LocalStructureFunctions.StructuralHolesSampledTwoMode(sampledIds, twoMode);
+            }
+            else
+            {
+                (c, _) = LocalStructureFunctions.StructuralHoles(network.Nodeset.NodeIdArray, oneModes);
+            }
+            return network.Nodeset.DefineAndSetNodeAttributeValues(attrName, c, NodeAttributeType.Float);
         }
 
         /// <summary>
-        /// Computes Burt's effective size for each node in the specified 1-mode layer(s) and stores
-        /// the result as a float node attribute. Effective size = k - Σ_j Σ_{q≠j} p_ij p_qj,
-        /// measuring the number of non-redundant contacts. Higher values indicate more structural
-        /// holes around the ego. Only 1-mode layers are accepted — project 2-mode layers first.
-        /// Burt's formula has no defined treatment of a tie from a node to itself, so a layer
+        /// Computes Burt's effective size for each node in the specified layer(s) and stores the
+        /// result as a float node attribute. Effective size = k - Σ_j Σ_{q≠j} p_ij p_qj, measuring
+        /// the number of non-redundant contacts. Higher values indicate more structural holes
+        /// around the ego. Accepts any number of 1-mode layers, or a single 2-mode layer on its
+        /// own (pseudo-projected: traversed node-hyperedge-node directly, without materializing a
+        /// 1-mode projection; tie strength is the count-weighted shared-hyperedge count). Because
+        /// a 2-mode ego network is every co-member and the per-ego cost grows with the square of
+        /// that count, a 2-mode layer requires samplesize > 0: only that many randomly sampled
+        /// nodes get an (exact, not approximated) value, and all others are left unset. Burt's
+        /// formula has no defined treatment of a tie from a node to itself, so a 1-mode layer
         /// where selfties are allowed is always refused, even if it has none. The per-node O(k²)
         /// computation (shared with Constraint) runs in parallel across up to 'maxthreads'
         /// threads (see 'setting()').
         /// Reference: Burt (1992) Structural Holes; Burt (2004) doi:10.1086/421787.
         /// </summary>
-        public static OperationResult EffectiveSize(Network network, string[]? layerNames, string? attrName = null)
+        public static OperationResult EffectiveSize(Network network, string[]? layerNames, string? attrName = null, int sampleSize = 0)
         {
-            if (network.Nodeset.Count == 0)
-                return OperationResult.Fail("NodesMissing", "Network has no nodes.");
-
-            List<ILayerOneMode> oneModes = [];
-            if (layerNames == null)
-            {
-                foreach (var (name, layer) in network.Layers)
-                {
-                    if (layer is ILayerTwoMode)
-                        return OperationResult.Fail("InvalidLayerType",
-                            $"Layer '{name}' is a 2-mode layer. Effective size requires 1-mode layers — use projecttwomodetoonemode() first.");
-                    if (layer is ILayerOneMode lom)
-                    {
-                        if (lom.Selfties)
-                            return OperationResult.Fail("LayerAllowsSelfties",
-                                $"Layer '{name}' allows selfties. Burt's effective size has no defined treatment of a tie from a node to itself, so it is refused for any layer where selfties are allowed — even if none are actually present.");
-                        oneModes.Add(lom);
-                    }
-                }
-            }
-            else
-            {
-                foreach (string name in layerNames)
-                {
-                    var lr = network.GetLayer(name);
-                    if (!lr.Success) return OperationResult.Fail(lr.Code, lr.Message);
-                    if (lr.Value is ILayerTwoMode)
-                        return OperationResult.Fail("InvalidLayerType",
-                            $"Layer '{name}' is a 2-mode layer. Effective size requires 1-mode layers.");
-                    if (lr.Value is ILayerOneMode lom)
-                    {
-                        if (lom.Selfties)
-                            return OperationResult.Fail("LayerAllowsSelfties",
-                                $"Layer '{name}' allows selfties. Burt's effective size has no defined treatment of a tie from a node to itself, so it is refused for any layer where selfties are allowed — even if none are actually present.");
-                        oneModes.Add(lom);
-                    }
-                }
-            }
-            if (oneModes.Count == 0)
-                return OperationResult.Fail("NoLayers", "No 1-mode layers found.");
+            var resolved = ResolveStructuralHolesLayers(network, layerNames, "EffectiveSize", out var oneModes, out var twoMode);
+            if (!resolved.Success)
+                return OperationResult.Fail(resolved.Code, resolved.Message);
 
             string layerTag = layerNames?.Length == 1 ? layerNames[0] + "_" : (layerNames == null ? "" : "multilayer_");
             attrName = !string.IsNullOrEmpty(attrName) ? attrName : layerTag + "effectivesize";
 
-            uint[] nodeIds = network.Nodeset.NodeIdArray;
-            var (_, es) = LocalStructureFunctions.StructuralHoles(nodeIds, oneModes);
-            var attrDict = es.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
-            return network.Nodeset.DefineAndSetNodeAttributeValues(attrName, attrDict, NodeAttributeType.Float);
+            Dictionary<uint, double> es;
+            if (twoMode != null)
+            {
+                if (sampleSize <= 0)
+                    return OperationResult.Fail("SampleSizeRequired",
+                        "EffectiveSize on a 2-mode layer requires samplesize > 0: a 2-mode ego network's cost grows with the square of its (potentially large) projected degree, so an exact value for every node isn't offered.");
+                uint[] sampledIds = CentralityFunctions.SampleNodes(network.Nodeset.NodeIdArray, sampleSize);
+                (_, es) = LocalStructureFunctions.StructuralHolesSampledTwoMode(sampledIds, twoMode);
+            }
+            else
+            {
+                (_, es) = LocalStructureFunctions.StructuralHoles(network.Nodeset.NodeIdArray, oneModes);
+            }
+            return network.Nodeset.DefineAndSetNodeAttributeValues(attrName, es, NodeAttributeType.Float);
         }
 
         /// <summary>
         /// Degree assortativity (Newman 2002): Pearson correlation between the degrees
-        /// of connected node pairs. For directed layers uses out-degree of source and
-        /// in-degree of target; for undirected uses degree of both endpoints.
+        /// of connected node pairs. For directed (1-mode) layers uses out-degree of source and
+        /// in-degree of target; for undirected (1-mode) layers uses degree of both endpoints.
+        /// For a 2-mode layer (pseudo-projected: traversed node-hyperedge-node directly, without
+        /// materializing a 1-mode projection), degree is always the existing binary projected
+        /// degree (number of distinct co-affiliates, matching degree()'s own 2-mode convention),
+        /// and 'projection' controls only how a pair of co-affiliates is counted: 'binary'
+        /// (default) counts a pair once regardless of how many hyperedges it shares; 'count'
+        /// counts it once per shared hyperedge, matching getedge()'s count-weighted projection.
         /// Returns a value in [-1, 1]: positive = hubs connect to hubs,
         /// negative = hubs connect to low-degree nodes.
         /// </summary>
-        public static OperationResult<double> DegreeAssortativity(Network network, string layerName)
+        public static OperationResult<double> DegreeAssortativity(Network network, string layerName, ProjectionMethod projection = ProjectionMethod.Binary)
         {
             if (network.Nodeset.Count == 0)
                 return OperationResult<double>.Fail("NodesMissing", "Network has no nodes.");
-            var lr = network.GetOneModeLayerForRead(layerName);
+            var lr = network.GetLayer(layerName);
             if (!lr.Success)
                 return OperationResult<double>.Fail(lr.Code, lr.Message);
-            double r = NetworkLevelFunctions.DegreeAssortativity(network.Nodeset.NodeIdArray, lr.Value!);
+            if (projection == ProjectionMethod.Newman)
+                return OperationResult<double>.Fail("InvalidProjection", "DegreeAssortativity only supports the 'binary' or 'count' projection method.");
+
+            double r = lr.Value is ILayerOneMode oneMode
+                ? NetworkLevelFunctions.DegreeAssortativity(network.Nodeset.NodeIdArray, oneMode)
+                : NetworkLevelFunctions.DegreeAssortativityTwoMode(network.Nodeset.NodeIdArray, lr.Value!, projection);
             return OperationResult<double>.Ok(r);
         }
 
@@ -462,15 +519,22 @@ namespace Threadle.Core.Analysis
         /// Attribute assortativity (Newman 2003): tendency of connected nodes to share
         /// the same value of a node attribute. For Float/Int attributes uses Pearson
         /// correlation; for Char/String/Bool uses the nominal mixing formula.
+        /// For a 2-mode layer (pseudo-projected: traversed node-hyperedge-node directly, without
+        /// materializing a 1-mode projection), 'projection' controls how a pair of co-affiliates
+        /// is counted: 'binary' (default) counts a pair once regardless of how many hyperedges it
+        /// shares; 'count' counts it once per shared hyperedge, matching getedge()'s
+        /// count-weighted projection.
         /// Returns a value in [-1, 1]. Nodes with missing attribute values are skipped.
         /// </summary>
-        public static OperationResult<double> Assortativity(Network network, string layerName, string attrName)
+        public static OperationResult<double> Assortativity(Network network, string layerName, string attrName, ProjectionMethod projection = ProjectionMethod.Binary)
         {
             if (network.Nodeset.Count == 0)
                 return OperationResult<double>.Fail("NodesMissing", "Network has no nodes.");
-            var lr = network.GetOneModeLayerForRead(layerName);
+            var lr = network.GetLayer(layerName);
             if (!lr.Success)
                 return OperationResult<double>.Fail(lr.Code, lr.Message);
+            if (projection == ProjectionMethod.Newman)
+                return OperationResult<double>.Fail("InvalidProjection", "Assortativity only supports the 'binary' or 'count' projection method.");
 
             if (!network.Nodeset.NodeAttributeDefinitionManager.TryGetAttributeIndex(attrName, out byte attrIndex))
                 return OperationResult<double>.Fail("AttributeUnknown", $"Attribute '{attrName}' not found.");
@@ -483,6 +547,7 @@ namespace Threadle.Core.Analysis
                 return OperationResult<double>.Fail(rawResult.Code, rawResult.Message);
             var raw = rawResult.Value!;
 
+            bool isOneMode = lr.Value is ILayerOneMode;
             double r;
             if (attrType == NodeAttributeType.Float || attrType == NodeAttributeType.Int)
             {
@@ -490,32 +555,44 @@ namespace Threadle.Core.Analysis
                 foreach (var (id, obj) in raw)
                     if (obj != null)
                         vals[id] = attrType == NodeAttributeType.Int ? (double)(int)obj : (double)(float)obj;
-                r = NetworkLevelFunctions.ContinuousAssortativity(lr.Value!, vals);
+                r = isOneMode
+                    ? NetworkLevelFunctions.ContinuousAssortativity((ILayerOneMode)lr.Value!, vals)
+                    : NetworkLevelFunctions.ContinuousAssortativityTwoMode(lr.Value!, vals, vals, nodeIds, projection);
             }
             else
             {
                 var cats = new Dictionary<uint, string>(raw.Count);
                 foreach (var (id, obj) in raw)
                     if (obj != null) cats[id] = obj.ToString()!;
-                r = NetworkLevelFunctions.CategoricalAssortativity(lr.Value!, cats);
+                r = isOneMode
+                    ? NetworkLevelFunctions.CategoricalAssortativity((ILayerOneMode)lr.Value!, cats)
+                    : NetworkLevelFunctions.CategoricalAssortativityTwoMode(lr.Value!, cats, nodeIds, projection);
             }
 
             return OperationResult<double>.Ok(r);
         }
 
         /// <summary>
-        /// Computes the MAN dyad census and reciprocity measures for a single 1-mode layer.
-        /// Returns counts of Mutual, Asymmetric and Null dyads plus ArcReciprocity and
-        /// DyadicReciprocity. Undirected layers are accepted: all non-null dyads are Mutual.
+        /// Computes the MAN dyad census and reciprocity measures for a single layer. Returns
+        /// counts of Mutual, Asymmetric and Null dyads plus ArcReciprocity and DyadicReciprocity.
+        /// Undirected (1-mode) layers are accepted: all non-null dyads are Mutual. A 2-mode layer
+        /// (pseudo-projected: traversed node-hyperedge-node directly, without materializing a
+        /// 1-mode projection) is likewise accepted and, since an affiliation has no direction, is
+        /// trivially all-mutual (Asymmetric is always 0, ArcReciprocity and DyadicReciprocity are
+        /// 1.0 whenever any Mutual dyad exists) - Mutual is the exact count of distinct pairs
+        /// sharing at least one hyperedge (binary projected degree, summed over all nodes and
+        /// divided by two).
         /// </summary>
         public static OperationResult<Dictionary<string, object>> DyadCensus(Network network, string layerName)
         {
             if (network.Nodeset.Count == 0)
                 return OperationResult<Dictionary<string, object>>.Fail("NodesMissing", "Network has no nodes.");
-            var lr = network.GetOneModeLayerForRead(layerName);
+            var lr = network.GetLayer(layerName);
             if (!lr.Success)
                 return OperationResult<Dictionary<string, object>>.Fail(lr.Code, lr.Message);
-            var result = NetworkLevelFunctions.DyadCensus(network.Nodeset.NodeIdArray, lr.Value!);
+            var result = lr.Value is ILayerOneMode oneMode
+                ? NetworkLevelFunctions.DyadCensus(network.Nodeset.NodeIdArray, oneMode)
+                : NetworkLevelFunctions.DyadCensusTwoMode(network.Nodeset.NodeIdArray, lr.Value!);
             return OperationResult<Dictionary<string, object>>.Ok(result);
         }
 
@@ -526,42 +603,16 @@ namespace Threadle.Core.Analysis
         /// </summary>
         public static OperationResult Coreness(Network network, string[]? layerNames, string? attrName = null)
         {
-            if (network.Nodeset.Count == 0)
-                return OperationResult.Fail("NodesMissing", "Network has no nodes.");
-
-            List<ILayerOneMode> oneModes = [];
-            if (layerNames == null)
-            {
-                foreach (var (name, layer) in network.Layers)
-                {
-                    if (layer is ILayerTwoMode)
-                        return OperationResult.Fail("InvalidLayerType",
-                            $"Layer '{name}' is a 2-mode layer. Coreness is not defined for 2-mode layers — use projecttwomodetoonemode() first, or specify only 1-mode layers.");
-                    if (layer is ILayerOneMode lom) oneModes.Add(lom);
-                }
-            }
-            else
-            {
-                foreach (string name in layerNames)
-                {
-                    var lr = network.GetLayer(name);
-                    if (!lr.Success) return OperationResult.Fail(lr.Code, lr.Message);
-                    if (lr.Value is ILayerTwoMode)
-                        return OperationResult.Fail("InvalidLayerType",
-                            $"Layer '{name}' is a 2-mode layer. Coreness is not defined for 2-mode layers — use projecttwomodetoonemode() first.");
-                    if (lr.Value is ILayerOneMode lom) oneModes.Add(lom);
-                }
-            }
-            if (oneModes.Count == 0)
-                return OperationResult.Fail("NoLayers", "No 1-mode layers found.");
+            var resolveResult = ResolveOneModeOnlyLayers(network, layerNames, "Coreness", out var oneModes);
+            if (!resolveResult.Success)
+                return OperationResult.Fail(resolveResult.Code, resolveResult.Message);
 
             string layerTag = layerNames?.Length == 1 ? layerNames[0] + "_" : (layerNames == null ? "" : "multilayer_");
             attrName = !string.IsNullOrEmpty(attrName) ? attrName : layerTag + "coreness";
 
             uint[] nodeIds = network.Nodeset.NodeIdArray;
             var values = LocalStructureFunctions.Coreness(nodeIds, oneModes);
-            var attrDict = values.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.ToString());
-            return network.Nodeset.DefineAndSetNodeAttributeValues(attrName, attrDict, NodeAttributeType.Int);
+            return network.Nodeset.DefineAndSetNodeAttributeValues(attrName, values);
         }
 
         /// <summary>
@@ -581,13 +632,14 @@ namespace Threadle.Core.Analysis
 
             uint[] nodeIds = network.Nodeset.NodeIdArray;
             uint[] sources = CentralityFunctions.SampleNodes(nodeIds, sampleSize);
+            var nodeIndex = new Dictionary<uint, int>(nodeIds.Length);
+            for (int i = 0; i < nodeIds.Length; i++) nodeIndex[nodeIds[i]] = i;
 
-            var (bw, _, _, _) = CentralityFunctions.AccumulateBFSCentralitiesForSources(sources, one, dynTwo, statTwo, traversal);
+            var bw = BrandesBetweenness.NodeBetweenness(sources, nodeIds, nodeIndex, one, dynTwo, statTwo, traversal);
 
             var final = CentralityFunctions.FinalizeBetweenness(bw, nodeIds, sources.Length);
             attrName = string.IsNullOrEmpty(attrName) ? "betweenness" : attrName;
-            var attrDict = final.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.ToString(CultureInfo.InvariantCulture));
-            return network.Nodeset.DefineAndSetNodeAttributeValues(attrName, attrDict, NodeAttributeType.Float);
+            return network.Nodeset.DefineAndSetNodeAttributeValues(attrName, final, NodeAttributeType.Float);
         }
 
         /// <summary>
@@ -615,8 +667,10 @@ namespace Threadle.Core.Analysis
 
             uint[] nodeIds = network.Nodeset.NodeIdArray;
             uint[] sources = CentralityFunctions.SampleNodes(nodeIds, sampleSize);
+            var nodeIndex = new Dictionary<uint, int>(nodeIds.Length);
+            for (int i = 0; i < nodeIds.Length; i++) nodeIndex[nodeIds[i]] = i;
 
-            var raw = CentralityFunctions.AccumulateEdgeBetweennessForSources(sources, layer, EdgeTraversal.Out);
+            var raw = BrandesBetweenness.EdgeBetweenness(sources, nodeIds, nodeIndex, layer, EdgeTraversal.Out);
             var final = normalize
                 ? CentralityFunctions.FinalizeEdgeBetweenness(raw, nodeIds.Length, sources.Length)
                 : raw;
@@ -635,8 +689,10 @@ namespace Threadle.Core.Analysis
         /// Calculates closeness centrality using Wasserman-Faust normalization, which handles
         /// disconnected components by incorporating the reachable proportion of nodes.
         /// When sampleSize > 0, uses a random subset of source nodes. The per-source BFS passes
-        /// (shared with BetweennessCentrality and HarmonicCentrality) run in parallel across up to
-        /// 'maxthreads' threads (see 'setting()').
+        /// run in parallel across up to 'maxthreads' threads (see 'setting()'); unlike
+        /// BetweennessCentrality, this only needs shortest-path distances, not path counts, so it
+        /// uses the cheaper plain-BFS traversal (linear in hyperedge sizes on a 2-mode layer,
+        /// rather than Brandes' quadratic worst case).
         /// </summary>
         public static OperationResult ClosenessCentrality(Network network, string[]? layerNames, string? attrName = null, int sampleSize = 0, EdgeTraversal traversal = EdgeTraversal.Out)
         {
@@ -645,21 +701,24 @@ namespace Threadle.Core.Analysis
 
             uint[] nodeIds = network.Nodeset.NodeIdArray;
             uint[] sources = CentralityFunctions.SampleNodes(nodeIds, sampleSize);
+            var nodeIndex = new Dictionary<uint, int>(nodeIds.Length);
+            for (int i = 0; i < nodeIds.Length; i++) nodeIndex[nodeIds[i]] = i;
 
-            var (_, cdSum, cdReach, _) = CentralityFunctions.AccumulateBFSCentralitiesForSources(sources, one, dynTwo, statTwo, traversal);
+            var (cdSum, cdReach, _) = CentralityFunctions.AccumulateDistanceCentralitiesForSources(sources, nodeIndex, nodeIds, one, dynTwo, statTwo, traversal);
 
             var final = CentralityFunctions.FinalizeCloseness(cdSum, cdReach, nodeIds);
             attrName = string.IsNullOrEmpty(attrName) ? "closeness" : attrName;
-            var attrDict = final.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.ToString(CultureInfo.InvariantCulture));
-            return network.Nodeset.DefineAndSetNodeAttributeValues(attrName, attrDict, NodeAttributeType.Float);
+            return network.Nodeset.DefineAndSetNodeAttributeValues(attrName, final, NodeAttributeType.Float);
         }
 
         /// <summary>
         /// Calculates harmonic centrality (sum of inverse distances to all reachable nodes).
         /// When normalize = true, divides by (n-1). Handles disconnected graphs naturally.
         /// When sampleSize > 0, uses a random subset of source nodes. The per-source BFS passes
-        /// (shared with BetweennessCentrality and ClosenessCentrality) run in parallel across up to
-        /// 'maxthreads' threads (see 'setting()').
+        /// run in parallel across up to 'maxthreads' threads (see 'setting()'); unlike
+        /// BetweennessCentrality, this only needs shortest-path distances, not path counts, so it
+        /// uses the cheaper plain-BFS traversal (linear in hyperedge sizes on a 2-mode layer,
+        /// rather than Brandes' quadratic worst case).
         /// </summary>
         public static OperationResult HarmonicCentrality(Network network, string[]? layerNames, string? attrName = null, int sampleSize = 0, bool normalize = true, EdgeTraversal traversal = EdgeTraversal.Out)
         {
@@ -668,13 +727,14 @@ namespace Threadle.Core.Analysis
 
             uint[] nodeIds = network.Nodeset.NodeIdArray;
             uint[] sources = CentralityFunctions.SampleNodes(nodeIds, sampleSize);
+            var nodeIndex = new Dictionary<uint, int>(nodeIds.Length);
+            for (int i = 0; i < nodeIds.Length; i++) nodeIndex[nodeIds[i]] = i;
 
-            var (_, _, _, hm) = CentralityFunctions.AccumulateBFSCentralitiesForSources(sources, one, dynTwo, statTwo, traversal);
+            var (_, _, hm) = CentralityFunctions.AccumulateDistanceCentralitiesForSources(sources, nodeIndex, nodeIds, one, dynTwo, statTwo, traversal);
 
             var final = CentralityFunctions.FinalizeHarmonic(hm, nodeIds, normalize);
             attrName = string.IsNullOrEmpty(attrName) ? "harmonic" : attrName;
-            var attrDict = final.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.ToString(CultureInfo.InvariantCulture));
-            return network.Nodeset.DefineAndSetNodeAttributeValues(attrName, attrDict, NodeAttributeType.Float);
+            return network.Nodeset.DefineAndSetNodeAttributeValues(attrName, final, NodeAttributeType.Float);
         }
 
         /// <summary>
@@ -693,31 +753,46 @@ namespace Threadle.Core.Analysis
             var scores = CentralityFunctions.EigenvectorCentrality(nodeIds, one, dynTwo, statTwo, traversal, maxIterations, tolerance);
 
             attrName = string.IsNullOrEmpty(attrName) ? "eigenvector" : attrName;
-            var attrDict = scores.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.ToString(CultureInfo.InvariantCulture));
-            return network.Nodeset.DefineAndSetNodeAttributeValues(attrName, attrDict, NodeAttributeType.Float);
+            return network.Nodeset.DefineAndSetNodeAttributeValues(attrName, scores, NodeAttributeType.Float);
         }
 
         /// <summary>
-        /// Calculates PageRank scores. Precomputes projected out-neighbor lists (deduplicated),
-        /// handles dangling nodes, and iterates until convergence. Default damping factor 0.85.
+        /// Calculates PageRank scores on directed out-edges of 1-mode layers and a projection of 2-mode
+        /// layers, handles dangling nodes, and iterates until convergence. Default damping factor 0.85.
+        /// 'projection' sets how 2-mode layers contribute: 'binary' (default; each distinct co-affiliate
+        /// is one tie), 'count' (one tie per shared hyperedge) or 'newman' (1/(k-1) per shared hyperedge
+        /// of size k). 'lowMemory' sets how 'binary' is computed: "auto" (default; the neighbour table if
+        /// it fits in memory, else on the fly), "true" (on the fly) or "false" (the table). The returned
+        /// message says which way was used.
         /// </summary>
-        public static OperationResult PageRank(Network network, string[]? layerNames, string? attrName = null, double dampingFactor = 0.85, int maxIterations = 100, double tolerance = 1e-8)
+        public static OperationResult PageRank(Network network, string[]? layerNames, string? attrName = null, double dampingFactor = 0.85, int maxIterations = 100, double tolerance = 1e-8,
+            ProjectionMethod projection = ProjectionMethod.Binary, string lowMemory = "auto")
         {
             if (!TryResolveLayers(network, layerNames, out var one, out var dynTwo, out var statTwo, out var err))
                 return err!;
+            CentralityFunctions.PageRankLowMemory mode;
+            switch ((lowMemory ?? "auto").Trim().ToLowerInvariant())
+            {
+                case "auto": mode = CentralityFunctions.PageRankLowMemory.Auto; break;
+                case "true": mode = CentralityFunctions.PageRankLowMemory.True; break;
+                case "false": mode = CentralityFunctions.PageRankLowMemory.False; break;
+                default: return OperationResult.Fail("InvalidArgument", $"lowmemory must be 'auto', 'true' or 'false', not '{lowMemory}'.");
+            }
 
             uint[] nodeIds = network.Nodeset.NodeIdArray;
-            var scores = CentralityFunctions.PageRank(nodeIds, one, dynTwo, statTwo, dampingFactor, maxIterations, tolerance);
+            var scores = CentralityFunctions.PageRank(nodeIds, one, dynTwo, statTwo, dampingFactor, maxIterations, tolerance, projection, mode);
+            if (!scores.Success)
+                return OperationResult.Fail(scores.Code, scores.Message);
 
             attrName = string.IsNullOrEmpty(attrName) ? "pagerank" : attrName;
-            var attrDict = scores.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.ToString(CultureInfo.InvariantCulture));
-            return network.Nodeset.DefineAndSetNodeAttributeValues(attrName, attrDict, NodeAttributeType.Float);
+            var stored = network.Nodeset.DefineAndSetNodeAttributeValues(attrName, scores.Value!, NodeAttributeType.Float);
+            return stored.Success ? OperationResult.Ok($"PageRank: {scores.Message}. {stored.Message}") : stored;
         }
 
         /// <summary>
         /// Calculates local clustering coefficient for each node in the specified 1-mode layer(s)
         /// and stores the result as a float node attribute. Only 1-mode layers are accepted;
-        /// 2-mode layers must be projected first via ProjectTwoModeToOneMode().
+        /// 2-mode layers must be projected first via projecttwomode().
         /// Auto-selects formula based on layer type (directed/undirected, binary/valued) unless
         /// method is specified explicitly. The Onnela method is refused for any layer where
         /// selfties are allowed, even if it has none, since its normalization by the global
@@ -728,46 +803,13 @@ namespace Threadle.Core.Analysis
         /// </summary>
         public static OperationResult ClusteringCoefficient(Network network, string[]? layerNames, string? attrName = null, ClusteringMethod method = ClusteringMethod.Auto, int sampleSize = 0)
         {
-            if (network.Nodeset.Count == 0)
-                return OperationResult.Fail("NodesMissing", "Network has no nodes.");
-
-            List<ILayerOneMode> oneModes = [];
-            if (layerNames == null)
-            {
-                foreach (var (name, layer) in network.Layers)
-                {
-                    if (layer is ILayerTwoMode)
-                        return OperationResult.Fail("InvalidLayerType",
-                            $"Layer '{name}' is a 2-mode layer. Clustering coefficient is not defined for 2-mode layers — use projecttwomodetoonemode() first, or specify only 1-mode layers.");
-                    if (layer is ILayerOneMode lom)
-                    {
-                        if (method == ClusteringMethod.Onnela && lom.Selfties)
-                            return OperationResult.Fail("LayerAllowsSelfties",
-                                $"Layer '{name}' allows selfties. Onnela's normalization (dividing by the global maximum edge weight) does not currently scan self-tie values when finding that maximum, so it is refused for any layer where selfties are allowed — even if none are actually present. Use a different method (e.g. 'barrat') for layers that permit selfties.");
-                        oneModes.Add(lom);
-                    }
-                }
-            }
-            else
-            {
-                foreach (string name in layerNames)
-                {
-                    var lr = network.GetLayer(name);
-                    if (!lr.Success) return OperationResult.Fail(lr.Code, lr.Message);
-                    if (lr.Value is ILayerTwoMode)
-                        return OperationResult.Fail("InvalidLayerType",
-                            $"Layer '{name}' is a 2-mode layer. Clustering coefficient is not defined for 2-mode layers — use projecttwomodetoonemode() first.");
-                    if (lr.Value is ILayerOneMode lom)
-                    {
-                        if (method == ClusteringMethod.Onnela && lom.Selfties)
-                            return OperationResult.Fail("LayerAllowsSelfties",
-                                $"Layer '{name}' allows selfties. Onnela's normalization (dividing by the global maximum edge weight) does not currently scan self-tie values when finding that maximum, so it is refused for any layer where selfties are allowed — even if none are actually present. Use a different method (e.g. 'barrat') for layers that permit selfties.");
-                        oneModes.Add(lom);
-                    }
-                }
-            }
-            if (oneModes.Count == 0)
-                return OperationResult.Fail("NoLayers", "No 1-mode layers found.");
+            var resolveResult = ResolveOneModeOnlyLayers(network, layerNames, "Clustering coefficient", out var oneModes,
+                (lom, name) => method == ClusteringMethod.Onnela && lom.Selfties
+                    ? OperationResult.Fail("LayerAllowsSelfties",
+                        $"Layer '{name}' allows selfties. Onnela's normalization (dividing by the global maximum edge weight) does not currently scan self-tie values when finding that maximum, so it is refused for any layer where selfties are allowed — even if none are actually present. Use a different method (e.g. 'barrat') for layers that permit selfties.")
+                    : OperationResult.Ok());
+            if (!resolveResult.Success)
+                return OperationResult.Fail(resolveResult.Code, resolveResult.Message);
 
             uint[] allNodeIds = network.Nodeset.NodeIdArray;
             uint[] sourceIds = (sampleSize > 0 && sampleSize < allNodeIds.Length)
@@ -792,8 +834,7 @@ namespace Threadle.Core.Analysis
             attrName = !string.IsNullOrEmpty(attrName) ? attrName : layerTag + "clustering" + methodSuffix;
 
             var values = LocalStructureFunctions.ClusteringCoefficient(sourceIds, oneModes, resolvedMethod);
-            var attrDict = values.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.ToString(CultureInfo.InvariantCulture));
-            return network.Nodeset.DefineAndSetNodeAttributeValues(attrName, attrDict, NodeAttributeType.Float);
+            return network.Nodeset.DefineAndSetNodeAttributeValues(attrName, values, NodeAttributeType.Float);
         }
 
         /// <summary>
@@ -803,34 +844,9 @@ namespace Threadle.Core.Analysis
         /// </summary>
         public static OperationResult<double> Transitivity(Network network, string[]? layerNames)
         {
-            if (network.Nodeset.Count == 0)
-                return OperationResult<double>.Fail("NodesMissing", "Network has no nodes.");
-
-            List<ILayerOneMode> oneModes = [];
-            if (layerNames == null)
-            {
-                foreach (var (name, layer) in network.Layers)
-                {
-                    if (layer is ILayerTwoMode)
-                        return OperationResult<double>.Fail("InvalidLayerType",
-                            $"Layer '{name}' is a 2-mode layer. Transitivity is not defined for 2-mode layers.");
-                    if (layer is ILayerOneMode lom) oneModes.Add(lom);
-                }
-            }
-            else
-            {
-                foreach (string name in layerNames)
-                {
-                    var lr = network.GetLayer(name);
-                    if (!lr.Success) return OperationResult<double>.Fail(lr.Code, lr.Message);
-                    if (lr.Value is ILayerTwoMode)
-                        return OperationResult<double>.Fail("InvalidLayerType",
-                            $"Layer '{name}' is a 2-mode layer.");
-                    if (lr.Value is ILayerOneMode lom) oneModes.Add(lom);
-                }
-            }
-            if (oneModes.Count == 0)
-                return OperationResult<double>.Fail("NoLayers", "No 1-mode layers found.");
+            var resolveResult = ResolveOneModeOnlyLayers(network, layerNames, "Transitivity", out var oneModes);
+            if (!resolveResult.Success)
+                return OperationResult<double>.Fail(resolveResult.Code, resolveResult.Message);
 
             double t = LocalStructureFunctions.Transitivity(network.Nodeset.NodeIdArray, oneModes);
             return OperationResult<double>.Ok(t);
@@ -887,20 +903,56 @@ namespace Threadle.Core.Analysis
         }
 
         /// <summary>
-        /// Computes summary statistics (Mean, Median, StdDev, Min, Max, Q1, Q3) over the edge values
-        /// of a valued 1-mode layer, using the same statistics machinery as GetAttributeSummary.
+        /// For a valued 1-mode layer: computes summary statistics (Mean, Median, StdDev, Min, Max,
+        /// Q1, Q3) over the edge values, using the same statistics machinery as GetAttributeSummary.
         /// Requires a valued layer — a binary layer has no varying values to summarize. For symmetric
-        /// (undirected) layers, each edge is counted once, not once per endpoint.
+        /// (undirected) layers, each edge is counted once, not once per endpoint. Returns Mean,
+        /// Median, StdDev, Min, Max, Q1, Q3, LayerName and EdgeCount.
+        /// For a 2-mode layer (pseudo-projected: no projection is performed here) instead computes
+        /// the same Mean/Median/StdDev/Min/Max/Q1/Q3 statistics over hyperedge *sizes*, plus
+        /// LayerName, NbrHyperedges, NbrAffiliations, and two numbers meant to help decide whether
+        /// projecttwomode() is memory-feasible before calling it: EstimatedProjectedEdgesUpperBound
+        /// (Σ k_h·(k_h−1)/2 over all hyperedges — a safe upper bound on the number of distinct
+        /// projected edges, computed in one O(hyperedge count) pass with no pair enumeration, and
+        /// dominated by the single largest hyperedge since its own contribution grows with the
+        /// square of its size) and EstimatedProjectionMemoryBytes (that bound times a deliberately
+        /// conservative, rounded per-edge byte constant derived from Threadle's actual storage:
+        /// projecttwomode() builds the projected layer directly, one node's co-affiliates at a
+        /// time (no global dictionary of every pair held in memory at once), so its peak is just
+        /// the finished layer's own size — an 8-byte Connection struct stored on both endpoints
+        /// for a valued/count projection, plus List growth slack from that incremental build).
+        /// Both of these are order-of-magnitude estimates, not precise predictions — treat them
+        /// as a smell test, not a guarantee.
         /// </summary>
         /// <param name="network">The Network structure.</param>
-        /// <param name="layerName">The name of the (valued) 1-mode layer.</param>
-        /// <returns>An <see cref="OperationResult"/> with Mean, Median, StdDev, Min, Max, Q1, Q3, LayerName and EdgeCount.</returns>
+        /// <param name="layerName">The name of the layer (1-mode valued, or 2-mode).</param>
+        /// <returns>An <see cref="OperationResult"/> with the fields described above.</returns>
         public static OperationResult<Dictionary<string, object>> GetLayerStats(Network network, string layerName)
         {
-            var lr = network.GetOneModeLayerForRead(layerName);
+            var lr = network.GetLayer(layerName);
             if (!lr.Success)
                 return OperationResult<Dictionary<string, object>>.Fail(lr.Code, lr.Message);
-            ILayerOneMode layer = lr.Value!;
+
+            if (lr.Value is ILayerTwoMode twoModeLayer)
+            {
+                List<float> sizes = [];
+                double sumKChooseTwo = 0.0;
+                foreach (var (_, memberIds) in twoModeLayer.GetAllHyperedgeData())
+                {
+                    int k = memberIds.Length;
+                    sizes.Add(k);
+                    sumKChooseTwo += (double)k * (k - 1) / 2.0;
+                }
+                var twoModeStats = Functions.CalculateValueStatistics(sizes);
+                twoModeStats["LayerName"] = layerName;
+                twoModeStats["NbrHyperedges"] = sizes.Count;
+                twoModeStats["NbrAffiliations"] = twoModeLayer.NbrAffiliations;
+                twoModeStats["EstimatedProjectedEdgesUpperBound"] = sumKChooseTwo;
+                twoModeStats["EstimatedProjectionMemoryBytes"] = sumKChooseTwo * 25.0;
+                return OperationResult<Dictionary<string, object>>.Ok(twoModeStats);
+            }
+
+            ILayerOneMode layer = (ILayerOneMode)lr.Value!;
             if (!layer.IsValued)
                 return OperationResult<Dictionary<string, object>>.Fail("LayerNotValued", $"Layer '{layerName}' is binary — getlayerstats() requires a valued layer.");
 
@@ -954,244 +1006,91 @@ namespace Threadle.Core.Analysis
 
             var results = new (uint From, uint To, ShortestPathResult Result)[pairs.Count];
 
-            System.Threading.Tasks.Parallel.For(0, pairs.Count, UserSettings.GetParallelOptions(), i =>
+            // The array-based search costs a setup proportional to the number of nodes and saves work
+            // proportional to the nodes each search reaches, which grows with the average degree: use it when
+            // 8 x pairs x average degree reaches the number of nodes (calibrated on sparse and dense test
+            // networks); otherwise the per-pair search, which needs no
+            // setup (same results either way).
+            int nodeCount = network.Nodeset.Count;
+            double neighbourEntries = 0;
+            foreach (var layer in one)
+                neighbourEntries += layer.NbrEdges * (layer.IsSymmetric ? 2.0 : 1.0);
+            foreach (ILayerTwoMode layer in dynTwo.Cast<ILayerTwoMode>().Concat(statTwo))
+                neighbourEntries += layer.NbrAffiliations * (layer.NbrAffiliations / Math.Max(1.0, layer.NbrHyperedges));
+            double averageDegree = nodeCount > 0 ? neighbourEntries / nodeCount : 0;
+            if (8.0 * pairs.Count * averageDegree < nodeCount)
             {
-                (uint from, uint to) = pairs[i];
-                ShortestPathResult result = from == to
-                    ? new ShortestPathResult(0, returnPath ? [from] : null)
-                    : PathFunctions.BidirectionalBFS(from, to, one, dynTwo, statTwo, returnPath);
-                results[i] = (from, to, result);
-            });
+                System.Threading.Tasks.Parallel.For(0, pairs.Count, UserSettings.GetParallelOptions(), i =>
+                {
+                    (uint from, uint to) = pairs[i];
+                    ShortestPathResult result = from == to
+                        ? new ShortestPathResult(0, returnPath ? [from] : null)
+                        : PathFunctions.BidirectionalBFS(from, to, one, dynTwo, statTwo, returnPath);
+                    results[i] = (from, to, result);
+                });
+                return OperationResult<List<(uint, uint, ShortestPathResult)>>.Ok([.. results]);
+            }
+
+            // Built once for the batch: compact node numbering, packed layers read through their arrays,
+            // 2-mode layers re-indexed; each thread reuses its own per-node arrays across its pairs
+            uint[] nodeIds = network.Nodeset.NodeIdArray;
+            var nodeIndex = new Dictionary<uint, int>(nodeIds.Length);
+            for (int i = 0; i < nodeIds.Length; i++) nodeIndex[nodeIds[i]] = i;
+            // Translating scattered packed 1-mode neighbour ids costs one pass over all of them; a batch whose
+            // early-stopping searches visit far fewer edges than that keeps the per-edge lookup. Same test as above,
+            // against the number of neighbour entries instead of nodes.
+            bool translate = 8.0 * pairs.Count * averageDegree >= neighbourEntries;
+            var fwd = GraphAlgorithms.BFSContext.Create(nodeIndex, nodeIds, one, dynTwo, statTwo, EdgeTraversal.Out, translate);
+            var bwd = fwd.WithTraversal(EdgeTraversal.In);
+
+            System.Threading.Tasks.Parallel.For(0, pairs.Count, UserSettings.GetParallelOptions(),
+                () => new PathFunctions.BidirScratch(),
+                (i, loopState, scratch) =>
+                {
+                    (uint from, uint to) = pairs[i];
+                    ShortestPathResult result = from == to
+                        ? new ShortestPathResult(0, returnPath ? [from] : null)
+                        : PathFunctions.BidirectionalBFS(nodeIndex[from], nodeIndex[to], fwd, bwd, scratch, returnPath);
+                    results[i] = (from, to, result);
+                    return scratch;
+                },
+                _ => { });
 
             return OperationResult<List<(uint, uint, ShortestPathResult)>>.Ok([.. results]);
         }
 
+        /// <summary>
+        /// Calculates exact shortest-path distances between all reachable node pairs and
+        /// aggregates them by node attribute category. Thin wrapper, kept in Analyses.cs so
+        /// every CLI command dispatches through one facade; see
+        /// <see cref="Distance.ShortestPathsNodeAttributeDistances"/> for the full
+        /// complexity/parallelization notes.
+        /// </summary>
+        public static OperationResult<StructureResult> ShortestPathsAttributes(Network network, string attrName, string[]? layerNames)
+        {
+            return Distance.ShortestPathsNodeAttributeDistances(network, attrName, layerNames);
+        }
 
-        ///// <summary>
-        ///// Calculates the shortest path between two nodes, either for a particular layer or for all layers.
-        ///// To work with all layers, set layerName to an empty string. Note that the shortest path takes edge
-        ///// directionality into account: if a layer has directional edges, this matters. For layers that are symmetric,
-        ///// the directionality is moot.
-        ///// If there is no path between the nodes, a distance of -1 is returned: note that this is also
-        ///// wrapped in a OperationResult.Success.
-        ///// Uses bidirectional BFS with hyperedge-aware expansion for 2-mode layers: each hyperedge's members
-        ///// are iterated at most once per direction, preventing frontier explosion from large affiliations
-        ///// (e.g. workplaces with 10k members).
-        ///// </summary>
-        ///// <param name="network">The network.</param>
-        ///// <param name="layerNames">The names of the layers to use (or null to use all layers).</param>
-        ///// <param name="nodeIdFrom">The source node id.</param>
-        ///// <param name="nodeIdTo">The destination node id.</param>
-        ///// <param name="returnPath">If true, the result also contains the sequence of node ids along the shortest path.</param>
-        ///// <returns>An OperationResult containing a ShortestPathResult with distance and optional path.</returns>
-        //public static OperationResult<ShortestPathResult> ShortestPath(Network network, string[]? layerNames, uint nodeIdFrom, uint nodeIdTo, bool returnPath = false)
-        //{
-        //    OperationResult nodeCheckResult = network.Nodeset.CheckThatNodesExist(nodeIdFrom, nodeIdTo);
-        //    if (!nodeCheckResult.Success)
-        //        return OperationResult<ShortestPathResult>.Fail(nodeCheckResult.Code, nodeCheckResult.Message);
-        //    if (nodeIdFrom == nodeIdTo)
-        //        return OperationResult<ShortestPathResult>.Ok(new ShortestPathResult(0, returnPath ? [nodeIdFrom] : null));
-
-        //    List<ILayer> resolvedLayers = [];
-        //    if (layerNames == null)
-        //        resolvedLayers.AddRange(network.Layers.Values);
-        //    else
-        //    {
-        //        foreach (string layerName in layerNames)
-        //        {
-        //            var layerResult = network.GetLayer(layerName);
-        //            if (!layerResult.Success)
-        //                return OperationResult<ShortestPathResult>.Fail(layerResult);
-        //            resolvedLayers.Add(layerResult.Value!);
-        //        }
-        //    }
-
-        //    GraphAlgorithms.SplitLayers(resolvedLayers, out var oneModes, out var twoModesDynamic, out var twoModesStatic);
-
-        //    var fwdDynVisited = Array.ConvertAll(twoModesDynamic.ToArray(), _ => new HashSet<Hyperedge>(ReferenceEqualityComparer.Instance));
-        //    var bwdDynVisited = Array.ConvertAll(twoModesDynamic.ToArray(), _ => new HashSet<Hyperedge>(ReferenceEqualityComparer.Instance));
-        //    var fwdStatVisited = Array.ConvertAll(twoModesStatic.ToArray(), _ => new HashSet<int>());
-        //    var bwdStatVisited = Array.ConvertAll(twoModesStatic.ToArray(), _ => new HashSet<int>());
-
-        //    var distFwd = new Dictionary<uint, int> { [nodeIdFrom] = 0 };
-        //    var distBwd = new Dictionary<uint, int> { [nodeIdTo] = 0 };
-        //    Dictionary<uint, uint>? predFwd = returnPath ? [] : null;
-        //    Dictionary<uint, uint>? predBwd = returnPath ? [] : null;
-        //    List<uint> frontierFwd = [nodeIdFrom];
-        //    List<uint> frontierBwd = [nodeIdTo];
-        //    int best = int.MaxValue;
-        //    uint meetingNode = 0;
-        //    int dFwd = 0, dBwd = 0;
-
-        //    while (frontierFwd.Count > 0 || frontierBwd.Count > 0)
-        //    {
-        //        if (best != int.MaxValue && best <= dFwd + dBwd + 1)
-        //            break;
-
-        //        if (frontierFwd.Count > 0 && (frontierBwd.Count == 0 || frontierFwd.Count <= frontierBwd.Count))
-        //        {
-        //            dFwd++;
-        //            List<uint> next = [];
-        //            foreach (uint u in frontierFwd)
-        //            {
-        //                foreach (var layer in oneModes)
-        //                    foreach (uint v in layer.GetNodeAlters(u, EdgeTraversal.Out))
-        //                        if (distFwd.TryAdd(v, dFwd))
-        //                        {
-        //                            next.Add(v);
-        //                            if (returnPath) predFwd![v] = u;
-        //                            if (distBwd.TryGetValue(v, out int bd))
-        //                            {
-        //                                int c = dFwd + bd;
-        //                                if (c < best) { best = c; meetingNode = v; }
-        //                            }
-        //                        }
-
-        //                for (int li = 0; li < twoModesDynamic.Count; li++)
-        //                {
-        //                    var hec = twoModesDynamic[li].GetNonEmptyHyperedgeCollection(u);
-        //                    if (hec == null) continue;
-        //                    foreach (var he in hec.HyperEdges)
-        //                        if (fwdDynVisited[li].Add(he))
-        //                            foreach (uint m in he.NodeIds)
-        //                                if (distFwd.TryAdd(m, dFwd))
-        //                                {
-        //                                    next.Add(m);
-        //                                    if (returnPath) predFwd![m] = u;
-        //                                    if (distBwd.TryGetValue(m, out int bd))
-        //                                    {
-        //                                        int c = dFwd + bd;
-        //                                        if (c < best) { best = c; meetingNode = m; }
-        //                                    }
-        //                                }
-        //                }
-
-        //                for (int li = 0; li < twoModesStatic.Count; li++)
-        //                {
-        //                    if (!twoModesStatic[li].TryGetNodeHyperedgeRange(u, out int nStart, out int nEnd)) continue;
-        //                    for (int k = nStart; k < nEnd; k++)
-        //                    {
-        //                        int hIdx = twoModesStatic[li].GetNodeHyperedgeIndex(k);
-        //                        if (!fwdStatVisited[li].Add(hIdx)) continue;
-        //                        twoModesStatic[li].GetHyperedgeRange(hIdx, out int hStart, out int hEnd);
-        //                        for (int j = hStart; j < hEnd; j++)
-        //                        {
-        //                            uint m = twoModesStatic[li].GetHyperedgeNodeAt(j);
-        //                            if (distFwd.TryAdd(m, dFwd))
-        //                            {
-        //                                next.Add(m);
-        //                                if (returnPath) predFwd![m] = u;
-        //                                if (distBwd.TryGetValue(m, out int bd))
-        //                                {
-        //                                    int c = dFwd + bd;
-        //                                    if (c < best) { best = c; meetingNode = m; }
-        //                                }
-        //                            }
-        //                        }
-        //                    }
-        //                }
-        //            }
-        //            frontierFwd = next;
-        //        }
-        //        else
-        //        {
-        //            dBwd++;
-        //            List<uint> next = [];
-        //            foreach (uint u in frontierBwd)
-        //            {
-        //                foreach (var layer in oneModes)
-        //                    foreach (uint v in layer.GetNodeAlters(u, EdgeTraversal.In))
-        //                        if (distBwd.TryAdd(v, dBwd))
-        //                        {
-        //                            next.Add(v);
-        //                            if (returnPath) predBwd![v] = u;
-        //                            if (distFwd.TryGetValue(v, out int fd))
-        //                            {
-        //                                int c = fd + dBwd;
-        //                                if (c < best) { best = c; meetingNode = v; }
-        //                            }
-        //                        }
-
-        //                for (int li = 0; li < twoModesDynamic.Count; li++)
-        //                {
-        //                    var hec = twoModesDynamic[li].GetNonEmptyHyperedgeCollection(u);
-        //                    if (hec == null) continue;
-        //                    foreach (var he in hec.HyperEdges)
-        //                        if (bwdDynVisited[li].Add(he))
-        //                            foreach (uint m in he.NodeIds)
-        //                                if (distBwd.TryAdd(m, dBwd))
-        //                                {
-        //                                    next.Add(m);
-        //                                    if (returnPath) predBwd![m] = u;
-        //                                    if (distFwd.TryGetValue(m, out int fd))
-        //                                    {
-        //                                        int c = fd + dBwd;
-        //                                        if (c < best) { best = c; meetingNode = m; }
-        //                                    }
-        //                                }
-        //                }
-
-        //                for (int li = 0; li < twoModesStatic.Count; li++)
-        //                {
-        //                    if (!twoModesStatic[li].TryGetNodeHyperedgeRange(u, out int nStart, out int nEnd)) continue;
-        //                    for (int k = nStart; k < nEnd; k++)
-        //                    {
-        //                        int hIdx = twoModesStatic[li].GetNodeHyperedgeIndex(k);
-        //                        if (!bwdStatVisited[li].Add(hIdx)) continue;
-        //                        twoModesStatic[li].GetHyperedgeRange(hIdx, out int hStart, out int hEnd);
-        //                        for (int j = hStart; j < hEnd; j++)
-        //                        {
-        //                            uint m = twoModesStatic[li].GetHyperedgeNodeAt(j);
-        //                            if (distBwd.TryAdd(m, dBwd))
-        //                            {
-        //                                next.Add(m);
-        //                                if (returnPath) predBwd![m] = u;
-        //                                if (distFwd.TryGetValue(m, out int fd))
-        //                                {
-        //                                    int c = fd + dBwd;
-        //                                    if (c < best) { best = c; meetingNode = m; }
-        //                                }
-        //                            }
-        //                        }
-        //                    }
-        //                }
-        //            }
-        //            frontierBwd = next;
-        //        }
-        //    }
-
-        //    int distance = best == int.MaxValue ? -1 : best;
-
-        //    uint[]? path = null;
-        //    if (returnPath && distance >= 0)
-        //    {
-        //        // Trace forward half: meetingNode → nodeIdFrom via predFwd, then reverse
-        //        var pathList = new List<uint>();
-        //        uint cur = meetingNode;
-        //        while (cur != nodeIdFrom)
-        //        {
-        //            pathList.Add(cur);
-        //            cur = predFwd![cur];
-        //        }
-        //        pathList.Add(nodeIdFrom);
-        //        pathList.Reverse(); // now [nodeIdFrom, ..., meetingNode]
-
-        //        // Trace backward half: meetingNode → nodeIdTo via predBwd
-        //        cur = meetingNode;
-        //        while (cur != nodeIdTo)
-        //        {
-        //            cur = predBwd![cur];
-        //            pathList.Add(cur);
-        //        }
-        //        path = [.. pathList];
-        //    }
-
-        //    return OperationResult<ShortestPathResult>.Ok(new ShortestPathResult(distance, path));
-        //}
+        /// <summary>
+        /// Initializes and executes a first-passage-time-based distance-measuring random
+        /// walker. Thin wrapper, kept in Analyses.cs so every CLI command dispatches through
+        /// one facade; see <see cref="Distance.RandomWalkNodeAttributeFirstPassageTimeDistances"/>
+        /// for the full parameter/parallelization notes.
+        /// </summary>
+        public static (OperationResult<StructureResult> Result, List<(string From, string To, int Step, long Count)>? Histograms) RandomWalkerFirstPassageTime(Network network, string attrName, int maxSteps, string[]? layers, float walkfactor, int minPairObs, bool balanced, bool weighted, bool returnHistograms = false, float[]? layerWeights = null)
+        {
+            return Distance.RandomWalkNodeAttributeFirstPassageTimeDistances(network, attrName, maxSteps, layers, walkfactor, minPairObs, balanced, weighted, returnHistograms, layerWeights);
+        }
 
         /// <summary>
         /// Calculates the density of the specified layer in the network. Can be 1-mode or 2-mode.
-        /// Using different methods for 1- resp 2-mode layers.
+        /// 1-mode is always exact (cheap: NbrEdges / potential edges). 2-mode defaults to a
+        /// 200-node sample, unlike most other samplesize-bearing commands' "0 means exact by
+        /// default" convention - its exact computation is genuinely O(sum of hyperedge sizes
+        /// squared), the same order as materializing a full projection, not the O(sum of
+        /// hyperedge sizes) a quick stat might suggest, so it is deliberately not the default
+        /// here. Pass sampleSize=0 explicitly for the exact value anyway - see
+        /// <see cref="Functions.Density(Network, ILayerTwoMode, int)"/>.
         /// </summary>
         /// <param name="network">The network containing the layer.</param>
         /// <param name="layerName">The name of the layer.</param>
@@ -1225,9 +1124,8 @@ namespace Threadle.Core.Analysis
                 return OperationResult<Dictionary<string, object>>.Fail(layerResult);
             ILayer layer = layerResult.Value!;
             Dictionary<uint, int> componentIndexMapping = Functions.ConnectedComponents(network, layer);
-            var attrDict = componentIndexMapping.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.ToString());
             attrName = (attrName != null && attrName.Length > 0) ? attrName : layerName + "_componentIndex";
-            var setAttrResult = network.Nodeset.DefineAndSetNodeAttributeValues(attrName, attrDict, NodeAttributeType.Int);
+            var setAttrResult = network.Nodeset.DefineAndSetNodeAttributeValues(attrName, componentIndexMapping);
             if (!setAttrResult.Success)
                 return OperationResult<Dictionary<string, object>>.Fail(setAttrResult);
 
@@ -1278,8 +1176,7 @@ namespace Threadle.Core.Analysis
             else
                 return OperationResult.Fail("InvalidLayerType", $"Layer '{layerName}' is neither a one-mode nor a two-mode layer.");
             // Convert the degree mapping into the <uint,string> format and store this as a node attribute
-            var attrDict = degreeMapping.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.ToString());
-            return network.Nodeset.DefineAndSetNodeAttributeValues(attrName, attrDict, NodeAttributeType.Int);
+            return network.Nodeset.DefineAndSetNodeAttributeValues(attrName, degreeMapping.Select(kvp => new KeyValuePair<uint, int>(kvp.Key, (int)kvp.Value)));
         }
 
         /// <summary>
@@ -1508,30 +1405,47 @@ namespace Threadle.Core.Analysis
         }
 
         /// <summary>
-        /// Resolves layerNames to a 1-mode-only layer list, shared by every community detection
-        /// method (CommunityDetectionLouvain, CommunityDetectionLabelPropagation, and future ones).
-        /// Rejects 2-mode layers with a "project first" message, matching Coreness/ClusteringCoefficient.
+        /// Resolves layerNames (or all layers, if null) to a List&lt;ILayerOneMode&gt;, failing if any
+        /// resolved layer is 2-mode. Shared by every 1-mode-only measure (Coreness,
+        /// ClusteringCoefficient, Transitivity, and — via TryResolveOneModeLayersForCommunityDetection
+        /// below — community detection's Girvan-Newman path). 'metricName' is woven into the
+        /// InvalidLayerType message so each caller still gets a precise error naming itself.
+        /// 'extraPerLayerCheck', if given, runs once per resolved 1-mode layer (name, layer) before
+        /// it's added to the result — e.g. ClusteringCoefficient's Onnela/Selfties rejection — and
+        /// its failure (if any) is returned immediately, preserving each caller's original check order.
         /// </summary>
-        private static bool TryResolveOneModeLayersForCommunityDetection(Network network, string[]? layerNames, out List<ILayerOneMode> oneModes, out OperationResult<Dictionary<string, object>>? error)
+        private static OperationResult ResolveOneModeOnlyLayers(Network network, string[]? layerNames, string metricName, out List<ILayerOneMode> oneModes, Func<ILayerOneMode, string, OperationResult>? extraPerLayerCheck = null)
         {
             oneModes = [];
             if (network.Nodeset.Count == 0)
+                return OperationResult.Fail("NodesMissing", "Network has no nodes.");
+
+            var localOneModes = oneModes;
+
+            OperationResult CheckLayer(string name, ILayer layer, bool namedExplicitly)
             {
-                error = OperationResult<Dictionary<string, object>>.Fail("NodesMissing", "Network has no nodes.");
-                return false;
+                if (layer is ILayerTwoMode)
+                    return OperationResult.Fail("InvalidLayerType",
+                        $"Layer '{name}' is a 2-mode layer. {metricName} is not defined for 2-mode layers " +
+                        $"— use projecttwomode() first{(namedExplicitly ? "" : ", or specify only 1-mode layers")}.");
+                if (layer is ILayerOneMode lom)
+                {
+                    if (extraPerLayerCheck != null)
+                    {
+                        var checkResult = extraPerLayerCheck(lom, name);
+                        if (!checkResult.Success) return checkResult;
+                    }
+                    localOneModes.Add(lom);
+                }
+                return OperationResult.Ok();
             }
 
             if (layerNames == null)
             {
                 foreach (var (name, layer) in network.Layers)
                 {
-                    if (layer is ILayerTwoMode)
-                    {
-                        error = OperationResult<Dictionary<string, object>>.Fail("InvalidLayerType",
-                            $"Layer '{name}' is a 2-mode layer. Community detection requires 1-mode layers — use projecttwomodetoonemode() first, or specify only 1-mode layers.");
-                        return false;
-                    }
-                    if (layer is ILayerOneMode lom) oneModes.Add(lom);
+                    var result = CheckLayer(name, layer, namedExplicitly: false);
+                    if (!result.Success) return result;
                 }
             }
             else
@@ -1539,23 +1453,158 @@ namespace Threadle.Core.Analysis
                 foreach (string name in layerNames)
                 {
                     var lr = network.GetLayer(name);
-                    if (!lr.Success)
-                    {
-                        error = OperationResult<Dictionary<string, object>>.Fail(lr.Code, lr.Message);
-                        return false;
-                    }
-                    if (lr.Value is ILayerTwoMode)
-                    {
-                        error = OperationResult<Dictionary<string, object>>.Fail("InvalidLayerType",
-                            $"Layer '{name}' is a 2-mode layer. Community detection requires 1-mode layers — use projecttwomodetoonemode() first.");
-                        return false;
-                    }
-                    if (lr.Value is ILayerOneMode lom) oneModes.Add(lom);
+                    if (!lr.Success) return OperationResult.Fail(lr.Code, lr.Message);
+                    var result = CheckLayer(name, lr.Value!, namedExplicitly: true);
+                    if (!result.Success) return result;
                 }
             }
+
             if (oneModes.Count == 0)
+                return OperationResult.Fail("NoLayers", "No 1-mode layers found.");
+            return OperationResult.Ok();
+        }
+
+        /// <summary>
+        /// Resolves layerNames to a 1-mode-only layer list for community detection's Girvan-Newman
+        /// path, which has no 2-mode counterpart (edge betweenness has no hyperedge analogue).
+        /// Thin wrapper around ResolveOneModeOnlyLayers, keeping this method's OperationResult&lt;
+        /// Dictionary&lt;string,object&gt;&gt;-shaped bool/out-error signature unchanged for its caller.
+        /// </summary>
+        private static bool TryResolveOneModeLayersForCommunityDetection(Network network, string[]? layerNames, out List<ILayerOneMode> oneModes, out OperationResult<Dictionary<string, object>>? error)
+        {
+            var resolveResult = ResolveOneModeOnlyLayers(network, layerNames, "Community detection", out oneModes);
+            if (!resolveResult.Success)
             {
-                error = OperationResult<Dictionary<string, object>>.Fail("NoLayers", "No 1-mode layers found.");
+                error = OperationResult<Dictionary<string, object>>.Fail(resolveResult.Code, resolveResult.Message);
+                return false;
+            }
+            error = null;
+            return true;
+        }
+
+        /// <summary>
+        /// Resolves layerNames (or, if null, every layer in the network) to either any number of
+        /// 1-mode layers, or exactly one 2-mode layer on its own (pseudo-projected: traversed
+        /// node-hyperedge-node directly, without materializing a 1-mode projection) — a 2-mode
+        /// layer can never be combined with any other layer, 1-mode or 2-mode. Shared by
+        /// Constraint/EffectiveSize (via ResolveStructuralHolesLayers) and community detection's
+        /// Louvain/Leiden/LabelPropagation/LPAm (via TryResolveLayersForCommunityDetection) — the
+        /// two places this "single 2-mode XOR many 1-mode" policy applies, as opposed to the BFS-
+        /// based family (TryResolveLayers), which allows freely mixing 1-mode and 2-mode layers in
+        /// one traversal, or the 1-mode-only family (ResolveOneModeOnlyLayers), which rejects
+        /// 2-mode outright. 'twoModeUsageHint', if given, is appended to the 2-mode-conflict
+        /// messages (Constraint/EffectiveSize use it to mention the samplesize &gt; 0 requirement;
+        /// community detection has no such requirement, so passes none). 'extraPerLayerCheck', if
+        /// given, runs once per resolved 1-mode layer (name, layer) — e.g. Constraint/EffectiveSize's
+        /// Selfties rejection — before it's added to the result.
+        /// </summary>
+        private static OperationResult ResolveSingleTwoModeOrManyOneModeLayers(Network network, string[]? layerNames, string metricName,
+            out List<ILayerOneMode> oneModes, out ILayerTwoMode? twoMode, string? twoModeUsageHint = null, Func<ILayerOneMode, string, OperationResult>? extraPerLayerCheck = null)
+        {
+            oneModes = [];
+            twoMode = null;
+            if (network.Nodeset.Count == 0)
+                return OperationResult.Fail("NodesMissing", "Network has no nodes.");
+
+            var localOneModes = oneModes;
+            string hint = twoModeUsageHint ?? "";
+            ILayerTwoMode? localTwoMode = null;
+            string? twoModeLayerName = null;
+
+            OperationResult CheckLayer(string name, ILayer layer)
+            {
+                if (layer is ILayerTwoMode ltm)
+                {
+                    if (localTwoMode != null || localOneModes.Count > 0)
+                        return OperationResult.Fail("InvalidLayerType",
+                            $"Layer '{name}' is a 2-mode layer. {metricName} supports a single 2-mode layer on its own{hint}, not combined with other layers.");
+                    localTwoMode = ltm;
+                    twoModeLayerName = name;
+                }
+                else if (layer is ILayerOneMode lom)
+                {
+                    if (localTwoMode != null)
+                        return OperationResult.Fail("InvalidLayerType",
+                            $"Layer '{name}' is a 1-mode layer, but 2-mode layer '{twoModeLayerName}' was already specified. {metricName} supports a single 2-mode layer on its own{hint}, not combined with other layers.");
+                    if (extraPerLayerCheck != null)
+                    {
+                        var checkResult = extraPerLayerCheck(lom, name);
+                        if (!checkResult.Success) return checkResult;
+                    }
+                    localOneModes.Add(lom);
+                }
+                return OperationResult.Ok();
+            }
+
+            IEnumerable<(string Name, ILayer Layer)> candidates;
+            if (layerNames == null)
+                candidates = network.Layers.Select(kv => (kv.Key, kv.Value));
+            else
+            {
+                var list = new List<(string, ILayer)>(layerNames.Length);
+                foreach (string name in layerNames)
+                {
+                    var lr = network.GetLayer(name);
+                    if (!lr.Success) return OperationResult.Fail(lr.Code, lr.Message);
+                    list.Add((name, lr.Value!));
+                }
+                candidates = list;
+            }
+
+            foreach (var (name, layer) in candidates)
+            {
+                var result = CheckLayer(name, layer);
+                if (!result.Success)
+                {
+                    twoMode = localTwoMode;
+                    return result;
+                }
+            }
+
+            twoMode = localTwoMode;
+            if (twoMode == null && oneModes.Count == 0)
+                return OperationResult.Fail("NoLayers", "No layers found.");
+            return OperationResult.Ok();
+        }
+
+        /// <summary>
+        /// Resolves layerNames (or, if null, every layer in the network) for Constraint/
+        /// EffectiveSize: any number of 1-mode layers without selfties, or exactly one 2-mode
+        /// layer on its own — a 2-mode layer cannot be combined with any other layer, since the
+        /// exact multilayer tie-strength combination (<see cref="LocalStructureFunctions.StructuralHoles"/>)
+        /// is only defined across 1-mode layers. Thin wrapper around
+        /// ResolveSingleTwoModeOrManyOneModeLayers.
+        /// </summary>
+        private static OperationResult ResolveStructuralHolesLayers(Network network, string[]? layerNames, string metricName, out List<ILayerOneMode> oneModes, out ILayerTwoMode? twoMode)
+        {
+            return ResolveSingleTwoModeOrManyOneModeLayers(network, layerNames, metricName, out oneModes, out twoMode,
+                twoModeUsageHint: " (with samplesize > 0)",
+                extraPerLayerCheck: (lom, name) => lom.Selfties
+                    ? OperationResult.Fail("LayerAllowsSelfties",
+                        $"Layer '{name}' allows selfties. Burt's {metricName.ToLowerInvariant()} has no defined treatment of a tie from a node to itself, so it is refused for any layer where selfties are allowed — even if none are actually present.")
+                    : OperationResult.Ok());
+        }
+
+        /// <summary>
+        /// Resolves layerNames for CommunityDetectionLouvain/Leiden/LabelPropagation/LPAm: any
+        /// number of 1-mode layers (as <see cref="TryResolveOneModeLayersForCommunityDetection"/>
+        /// accepts), or a single 2-mode layer on its own, pseudo-projected (traversed
+        /// node-hyperedge-node directly, without materializing a 1-mode projection; tie strength
+        /// is always count-weighted — see <see cref="CommunityFunctions"/>'s "2-mode community
+        /// detection" remarks for why no projection= parameter is offered). A 2-mode layer cannot
+        /// be combined with other layers. CommunityDetectionGirvanNewman keeps using the stricter
+        /// <see cref="TryResolveOneModeLayersForCommunityDetection"/>, since it has no 2-mode
+        /// counterpart (edge betweenness has no hyperedge analogue). Thin wrapper around
+        /// ResolveSingleTwoModeOrManyOneModeLayers, keeping this method's OperationResult&lt;
+        /// Dictionary&lt;string,object&gt;&gt;-shaped bool/out-error signature unchanged for its callers.
+        /// </summary>
+        private static bool TryResolveLayersForCommunityDetection(Network network, string[]? layerNames,
+            out List<ILayerOneMode> oneModes, out ILayerTwoMode? twoMode, out OperationResult<Dictionary<string, object>>? error)
+        {
+            var resolveResult = ResolveSingleTwoModeOrManyOneModeLayers(network, layerNames, "Community detection", out oneModes, out twoMode);
+            if (!resolveResult.Success)
+            {
+                error = OperationResult<Dictionary<string, object>>.Fail(resolveResult.Code, resolveResult.Message);
                 return false;
             }
             error = null;
@@ -1577,8 +1626,7 @@ namespace Threadle.Core.Analysis
         /// </summary>
         private static OperationResult<Dictionary<string, object>> StoreCommunityResult(Network network, string attrName, Dictionary<uint, int> communities, double modularity, int numRestarts = 1)
         {
-            var attrDict = communities.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.ToString());
-            var setResult = network.Nodeset.DefineAndSetNodeAttributeValues(attrName, attrDict, NodeAttributeType.Int);
+            var setResult = network.Nodeset.DefineAndSetNodeAttributeValues(attrName, communities);
             if (!setResult.Success)
                 return OperationResult<Dictionary<string, object>>.Fail(setResult);
 

@@ -5,7 +5,12 @@ using Threadle.Core.Utilities;
 namespace Threadle.Core.Analysis
 {
     /// <summary>
-    /// A collection of internal functions useful for the methods in Analyses.cs
+    /// Internal helpers for Analyses.cs, grouping several unrelated small
+    /// concerns rather than one theme: degree centrality and density (1-mode
+    /// and 2-mode), node-attribute summary statistics (per type, plus a
+    /// shared float-list statistics helper) and percentile calculation,
+    /// weighted random-alter selection for random walks, connected
+    /// components, and random edge sampling for the network generators.
     /// </summary>
     internal static class Functions
     {
@@ -29,16 +34,20 @@ namespace Threadle.Core.Analysis
         }
 
         /// <summary>
-        /// Calculates the degree centrality for a specific network and specific 2-mode layer.
+        /// Calculates the degree centrality for a specific network and specific 2-mode layer: each node's number of
+        /// distinct co-members (the binary projection's degree), in parallel - see
+        /// <see cref="GraphAlgorithms.TwoModeDistinctDegrees"/>.
         /// </summary>
         /// <param name="network">The Network structure.</param>
-        /// <param name="layerOneMode">The 2-mode layer object.</param>
-        /// <returns>Returns a dictionary with outdegree centrality measures by node id.</returns>
+        /// <param name="layerTwoMode">The 2-mode layer object.</param>
+        /// <returns>Returns a dictionary with degree centrality measures by node id.</returns>
         internal static Dictionary<uint, uint> DegreeCentrality(Network network, ILayerTwoMode layerTwoMode)
         {
-            Dictionary<uint, uint> degreeCentrality = [];
-            foreach (var nodeId in network.Nodeset.NodeIdArray)
-                degreeCentrality[nodeId] = (uint)layerTwoMode.GetNodeAlters(nodeId, EdgeTraversal.Both).Length;
+            uint[] nodeIds = network.Nodeset.NodeIdArray;
+            int[] degrees = GraphAlgorithms.TwoModeDistinctDegrees(nodeIds, layerTwoMode);
+            var degreeCentrality = new Dictionary<uint, uint>(nodeIds.Length);
+            for (int i = 0; i < nodeIds.Length; i++)
+                degreeCentrality[nodeIds[i]] = (uint)degrees[i];
             return degreeCentrality;
         }
 
@@ -58,8 +67,18 @@ namespace Threadle.Core.Analysis
 
         /// <summary>
         /// Calculates the density of a specific 2-mode layer in a specific network.
-        /// Does this by obtaining the number of node alters for each node.
-        /// Can take time for very large networks.
+        /// Defaults to a 200-node sample (unlike most other samplesize-bearing commands, which
+        /// default to an exact computation): summing every node's binary projected degree
+        /// (<see cref="ILayerTwoMode.GetNodeAlters"/>) is NOT the O(sum of hyperedge sizes) a
+        /// "pseudo-projected, nothing materialized" framing might suggest - GetNodeAlters itself
+        /// re-scans a node's hyperedges from scratch on every call, with no cross-call or
+        /// cross-hyperedge memoization, so summing it over every node costs O(sum of hyperedge
+        /// sizes squared): the same order as materializing a full binary projection, just never
+        /// persisted. That cost is inherent to an exact *binary* (deduplicated) degree count -
+        /// the same reason <see cref="NetworkLevelFunctions.DyadCensusTwoMode"/>'s exact Mutual
+        /// count has this cost too - not a missed optimization, so a sampled default is kept here
+        /// specifically (sampleSize=0 still computes the exact value on request, at that real cost,
+        /// through <see cref="GraphAlgorithms.TwoModeDistinctDegrees"/>, in parallel).
         /// </summary>
         /// <param name="network">The Network structure.</param>
         /// <param name="layer">The 2-mode layer object.</param>
@@ -72,14 +91,22 @@ namespace Threadle.Core.Analysis
 
             ulong nbrPotentialEdges = (ulong)nbrNodes * (ulong)(nbrNodes - 1);
             uint[] allNodeIds = network.Nodeset.NodeIdArray;
-            int actualSample = Math.Min(nbrNodes, sampleSize);
+
+            if (sampleSize <= 0 || sampleSize >= nbrNodes)
+            {
+                ulong sumAllAlters = 0;
+                foreach (int d in GraphAlgorithms.TwoModeDistinctDegrees(allNodeIds, layer))
+                    sumAllAlters += (ulong)d;
+                return (double)sumAllAlters / nbrPotentialEdges;
+            }
+
             uint[] ids = (uint[])allNodeIds.Clone();
-            Misc.SampleWithoutReplacementInPlace(ids, actualSample);
+            Misc.SampleWithoutReplacementInPlace(ids, sampleSize);
             ulong sumAlters = 0;
-            for (int i = 0; i < actualSample; i++)
+            for (int i = 0; i < sampleSize; i++)
                 sumAlters += (ulong)layer.GetNodeAlters(ids[i], EdgeTraversal.Out).Length;
 
-            double meanAlters = (double)sumAlters / actualSample;
+            double meanAlters = (double)sumAlters / sampleSize;
             return meanAlters * nbrNodes / (double)nbrPotentialEdges;
         }
 
@@ -459,39 +486,29 @@ namespace Threadle.Core.Analysis
 
         /// <summary>
         /// Identifies connected components in a network and assigns a unique identifier to each component.
+        /// Uses <see cref="GraphAlgorithms.BFS"/> (the same hyperedge-aware traversal diameter()/
+        /// eccentricity() use) for each unvisited seed node, rather than this method's own loop
+        /// calling <see cref="ILayer.GetNodeAlters"/> directly: GetNodeAlters re-scans a 2-mode
+        /// node's hyperedges from scratch on every call with no cross-call memoization, so calling
+        /// it once per node (as a hand-rolled BFS naturally would) costs O(sum of hyperedge sizes
+        /// squared) in aggregate; GraphAlgorithms.BFS instead gates each hyperedge behind a
+        /// per-traversal visited set, so it is expanded at most once across the whole BFS,
+        /// genuinely O(sum of hyperedge sizes). Same component assignment either way.
         /// </summary>
         /// <param name="network">The network containing the nodes to analyze.</param>
         /// <param name="layer">The layer used to retrieve neighboring nodes for traversal.</param>
         /// <returns>A dictionary mapping each node ID to its corresponding component ID.</returns>
         internal static Dictionary<uint, int> ConnectedComponents(Network network, ILayer layer)
         {
-            Dictionary<uint, int> componentIds = [];
-            int currentComponentId = 0;
-            HashSet<uint> visited = [];
-
-            foreach (uint nodeId in network.Nodeset.NodeIdArray)
-            {
-                if (!visited.Contains(nodeId))
-                {
-                    Queue<uint> queue = [];
-                    queue.Enqueue(nodeId);
-                    visited.Add(nodeId);
-                    while (queue.Count > 0)
-                    {
-                        uint current = queue.Dequeue();
-                        componentIds[current] = currentComponentId;
-                        foreach (uint neighborId in layer.GetNodeAlters(current, EdgeTraversal.Both))
-                        {
-                            if (!visited.Contains(neighborId))
-                            {
-                                visited.Add(neighborId);
-                                queue.Enqueue(neighborId);
-                            }
-                        }
-                    }
-                    currentComponentId++;
-                }
-            }
+            GraphAlgorithms.SplitLayers([layer], out var oneModes, out var twoModesDynamic, out var twoModesStatic);
+            uint[] nodeIds = network.Nodeset.NodeIdArray;
+            var nodeIndex = new Dictionary<uint, int>(nodeIds.Length);
+            for (int i = 0; i < nodeIds.Length; i++) nodeIndex[nodeIds[i]] = i;
+            var context = GraphAlgorithms.BFSContext.Create(nodeIndex, nodeIds, oneModes, twoModesDynamic, twoModesStatic, EdgeTraversal.Both);
+            var (_, _, label) = GraphAlgorithms.ComponentsInOrder(context);
+            Dictionary<uint, int> componentIds = new(nodeIds.Length);
+            for (int i = 0; i < nodeIds.Length; i++)
+                componentIds[nodeIds[i]] = label[i];
             return componentIds;
         }
 

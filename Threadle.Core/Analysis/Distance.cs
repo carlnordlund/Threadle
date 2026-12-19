@@ -14,7 +14,12 @@ namespace Threadle.Core.Analysis
         /// <summary>
         /// Calculates exact shortest-path distances between all reachable node pairs and aggregates
         /// them by node attribute category, returning mean/quartile/stdev/count layers per category
-        /// pair. Runs a full BFS from every node — O(N×(N+E)) — so it's only feasible for smaller
+        /// pair. Runs a full BFS from every node — O(N×(V+E)) for 1-mode layers, or O(N×sum of
+        /// hyperedge sizes) when a 2-mode layer is among the resolved layers (via
+        /// <see cref="GraphAlgorithms.BFS"/>, which gates each hyperedge behind a per-traversal
+        /// visited set so it's expanded at most once per source, rather than this method re-deriving
+        /// alters node-by-node via the non-memoized <see cref="ILayer.GetNodeAlters"/>, which would
+        /// cost O(N×sum of hyperedge sizes squared) in aggregate) — so it's only feasible for smaller
         /// networks; use shortestpaths() with a sampled set of node pairs for larger ones. Each
         /// source node's BFS and category-pair accumulation is independent of every other source's,
         /// so this runs in parallel across up to 'maxthreads' threads (see 'setting()').
@@ -58,14 +63,23 @@ namespace Threadle.Core.Analysis
             uint[] allNodeIds = nodeset.NodeIdArray;
             var mergeLock = new object();
 
+            GraphAlgorithms.SplitLayers(resolvedLayers, out var oneModes, out var twoModesDynamic, out var twoModesStatic);
+
+            // Built once, read-only for the rest of this call: every source's BFS below shares it
+            // rather than each one translating node ids to array slots from scratch.
+            var nodeIndex = new Dictionary<uint, int>(allNodeIds.Length);
+            for (int i = 0; i < allNodeIds.Length; i++) nodeIndex[allNodeIds[i]] = i;
+
             // Each source node's BFS and category-pair accumulation is independent of every
             // other source's, so this runs in parallel across up to 'maxthreads' threads (see
             // 'setting()'), with thread-local partial accumulators merged under a lock after
             // each thread's batch.
+            var bfsContext = GraphAlgorithms.BFSContext.Create(nodeIndex, allNodeIds, oneModes, twoModesDynamic, twoModesStatic, EdgeTraversal.Out);
             System.Threading.Tasks.Parallel.For(0, allNodeIds.Length, UserSettings.GetParallelOptions(),
                 () => (
                     DistDict: new Dictionary<(uint from, uint to), (double sum, double sumSq, int count)>(),
-                    HistDict: new Dictionary<(uint from, uint to), Dictionary<int, int>>()
+                    HistDict: new Dictionary<(uint from, uint to), Dictionary<int, int>>(),
+                    Scratch: new GraphAlgorithms.BFSScratch()
                 ),
                 (idx, loopState, local) =>
                 {
@@ -73,25 +87,12 @@ namespace Threadle.Core.Analysis
                     if (!labelToNodeId.TryGetValue(GetCategoryString(sourceNodeId), out uint sourceCatId))
                         return local;
 
-                    // BFS from sourceNodeId; use distances dict as visited set
-                    Queue<uint> queue = [];
-                    Dictionary<uint, int> distances = [];
-                    queue.Enqueue(sourceNodeId);
-                    distances[sourceNodeId] = 0;
-                    while (queue.Count > 0)
-                    {
-                        uint current = queue.Dequeue();
-                        int nextDist = distances[current] + 1;
-                        foreach (var layer in resolvedLayers)
-                            foreach (uint neighborId in layer.GetNodeAlters(current, EdgeTraversal.Out))
-                            {
-                                if (!distances.ContainsKey(neighborId))
-                                {
-                                    distances[neighborId] = nextDist;
-                                    queue.Enqueue(neighborId);
-                                }
-                            }
-                    }
+                    // Hyperedge-aware BFS from sourceNodeId: each 2-mode hyperedge among resolvedLayers
+                    // is expanded at most once across the whole traversal (see GraphAlgorithms.BFS),
+                    // instead of this loop's former per-node ILayer.GetNodeAlters calls, which re-scan
+                    // a node's hyperedges from scratch every time with no cross-call memoization and so
+                    // cost O(sum of hyperedge sizes squared) in aggregate across all sources.
+                    var distances = GraphAlgorithms.BFS(sourceNodeId, bfsContext, local.Scratch);
 
                     foreach (uint targetNodeId in allNodeIds)
                     {
@@ -516,7 +517,8 @@ namespace Threadle.Core.Analysis
             for (uint i = 0; i < (uint)labels.Length; i++)
             {
                 int poolIndex = nodesetResults.GetOrAddStringToPool(labels[i]);
-                nodesetResults._addNodeWithAttributes(i, (new List<byte> { labelIndex }, new List<NodeAttributeValue> { new NodeAttributeValue(poolIndex) }));
+                nodesetResults._addNodeWithoutAttribute(i);
+                nodesetResults.SetNodeAttribute(i, labelIndex, new NodeAttributeValue(poolIndex));
                 labelToNodeId[labels[i]] = i;
             }
 

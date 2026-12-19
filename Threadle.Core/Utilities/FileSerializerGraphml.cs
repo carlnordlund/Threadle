@@ -183,21 +183,16 @@ namespace Threadle.Core.Utilities
             {
                 writer.WriteStartElement("node");
                 writer.WriteAttributeString("id", nodeId.ToString(CultureInfo.InvariantCulture));
-                var tuple = nodeset.GetNodeAttributeTuple(nodeId);
-                if (tuple != null)
+                foreach (var (attrIndex, attrValue) in nodeset.GetNodeAttributePairs(nodeId).OrderBy(p => p.Index))
                 {
-                    var (attrIndexes, attrValues) = tuple.Value;
-                    for (int i = 0; i < attrIndexes.Count; i++)
+                    NodeAttributeType attrType = indexToType[attrIndex];
+                    string valueStr = attrType switch
                     {
-                        NodeAttributeType attrType = indexToType[attrIndexes[i]];
-                        string valueStr = attrType switch
-                        {
-                            NodeAttributeType.String => nodeset.GetStringFromPool(attrValues[i].RawValueAsInt()),
-                            NodeAttributeType.Bool => (bool)attrValues[i].GetValue(attrType)! ? "true" : "false",
-                            _ => attrValues[i].ToString(attrType)
-                        };
-                        WriteData(writer, $"v{attrIndexes[i]}", valueStr);
-                    }
+                        NodeAttributeType.String => nodeset.GetStringFromPool(attrValue.RawValueAsInt()),
+                        NodeAttributeType.Bool => (bool)attrValue.GetValue(attrType)! ? "true" : "false",
+                        _ => attrValue.ToString(attrType)
+                    };
+                    WriteData(writer, $"v{attrIndex}", valueStr);
                 }
                 writer.WriteEndElement();
             }
@@ -561,6 +556,16 @@ namespace Threadle.Core.Utilities
                 if (key.Skip || (key.Domain != "node" && key.Domain != "all"))
                     continue;
                 NodeAttributeType attrType = ThreadleType(key.Type);
+                // An integer key (GraphML 'int' or 'long') with values outside the 32-bit Int range (e.g. long
+                // identifiers or codes) is imported as String instead, so no value is lost
+                if (attrType == NodeAttributeType.Int)
+                    for (int i = 0; i < nodeIds.Length; i++)
+                        if (GetValue(graph, graph.NodeData[i], key.Id) is string s && s.Trim().Length > 0
+                            && ParseValue(nodeset, NodeAttributeType.Int, s) is null)
+                        {
+                            attrType = NodeAttributeType.String;
+                            break;
+                        }
                 var defineResult = nodeset.DefineNodeAttribute(key.Name, attrType);
                 if (!defineResult.Success)
                     continue;
