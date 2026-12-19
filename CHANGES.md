@@ -610,15 +610,12 @@
 - **`pagerank()`** is now parallelized (up to `maxthreads`, see `setting()`), same as
   `betweennesscentrality()`/`closenesscentrality()`/`harmoniccentrality()` already
   were — it was the one centrality measure (besides `eigenvectorcentrality()`) with no
-  parallel construct anywhere. Both the one-time out-neighbor precompute (each node
-  writes only its own disjoint output slot, no merge needed) and the per-iteration
-  update (a scatter-add, using the same thread-local-accumulator-merged-under-lock
-  pattern the other centralities already use) are parallelized; the outer iteration
-  loop itself stays sequential, since each iteration needs the previous one's fully-
-  merged result. No behavior change in the converged value — floating-point summation
-  order can differ slightly between a sequential and parallel run, same as any other
-  parallel reduction in this codebase, but this doesn't change the result beyond
-  ordinary floating-point rounding.
+  parallel construct anywhere. Both the one-time neighbour table and each iteration
+  run across threads; the outer iteration loop itself stays sequential, since each
+  iteration needs the previous one's complete result. Iterations are pull-based
+  (each node sums the shares of the nodes pointing to it), with no locks or
+  per-thread buffers, so the result does not depend on the number of threads (see
+  "`pagerank()` scales with threads and uses less memory" above).
 
 ### Internal cleanup
 
@@ -746,8 +743,9 @@
   always advertised the singular `constraint(...)`, which didn't actually
   work. The collision was only ever about the C# *type* name, not the
   dispatch *string*, so the key is now simply `"constraint"`, matching the
-  class, the `Syntax` string, and every other command's convention. (No
-  real users depend on `constraints(...)` yet, since this hasn't shipped.)
+  class, the `Syntax` string, and every other command's convention. 1.3.0
+  shipped with the plural key, so scripts that call `constraints(...)` must
+  now use `constraint(...)`.
 
 ### Deliberately out of scope
 
